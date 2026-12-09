@@ -37,8 +37,11 @@ pub struct Video {
     pub height: u32,
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
-    /// (données « longueur + NAL », durée en 1/90000 s, image clé)
+    /// (données « longueur + NAL », durée en 1/90000 s, image clé), dans l'ordre de décodage
     pub samples: Vec<(Vec<u8>, u32, bool)>,
+    /// images B : décalage affichage − décodage de chaque image (vide sinon) et retard initial
+    pub ctts: Vec<u32>,
+    pub delay: u32,
 }
 
 impl Video {
@@ -67,7 +70,24 @@ impl Video {
             };
             samples.push((buf, dur, key));
         }
-        Video { width, height, sps, pps, samples }
+        let (mut ctts, mut delay) = (Vec::new(), 0);
+        if pk.windows(2).any(|w| w[1].0 < w[0].0) {
+            // images B : arrivent dans l'ordre de décodage, horodatées à l'affichage.
+            // Décodage = horodatages triés, reculés du retard nécessaire pour ne jamais afficher avant de décoder.
+            let t0 = pk.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+            let pts: Vec<i64> = pk.iter().map(|p| ((p.0 - t0) * 90_000.0).round() as i64).collect();
+            let mut sorted = pts.clone();
+            sorted.sort_unstable();
+            let d = pts.iter().zip(&sorted).map(|(p, s)| s - p).max().unwrap_or(0).max(0);
+            let dts: Vec<i64> = sorted.iter().map(|s| s - d).collect();
+            let last = 90_000 / fps.max(1) as i64;
+            for i in 0..samples.len() {
+                samples[i].1 = dts.get(i + 1).map(|n| n - dts[i]).unwrap_or(last).max(1) as u32;
+            }
+            ctts = pts.iter().zip(&dts).map(|(p, q)| (p - q) as u32).collect();
+            delay = d as u32;
+        }
+        Video { width, height, sps, pps, samples, ctts, delay }
     }
 }
 
@@ -117,6 +137,8 @@ struct Track {
     name: String,
     video: Option<(u32, u32)>,
     enabled: bool,
+    ctts: Vec<u32>,
+    delay: u32,
 }
 
 impl Track {
@@ -196,13 +218,37 @@ impl Track {
         let co64 = full(b"co64", 0, 0, &co);
         let stsd = full(b"stsd", 0, 0, &cat(&[u32b(1).to_vec(), self.stsd.clone()]));
         let mut stbl = vec![stsd, stts];
+        if !self.ctts.is_empty() {
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            for &c in &self.ctts {
+                match runs.last_mut() {
+                    Some(r) if r.1 == c => r.0 += 1,
+                    _ => runs.push((1, c)),
+                }
+            }
+            let mut b = u32b(runs.len() as u32).to_vec();
+            for (n, c) in runs {
+                b.extend_from_slice(&u32b(n));
+                b.extend_from_slice(&u32b(c));
+            }
+            stbl.push(full(b"ctts", 0, 0, &b));
+        }
         if let Some(s) = stss {
             stbl.push(s);
         }
         stbl.extend([stsc, stsz, co64]);
         let minf = bx(b"minf", &cat(&[xmhd, dinf, bx(b"stbl", &cat(&stbl))]));
         let mdia = bx(b"mdia", &cat(&[mdhd, hdlr, minf]));
-        let mut parts = vec![tkhd, mdia];
+        let mut parts = vec![tkhd];
+        if self.delay > 0 {
+            // l'affichage commence après le retard dû aux images B
+            let mut el = u32b(1).to_vec();
+            el.extend_from_slice(&u32b(mdur.saturating_sub(self.delay as u64 * movie_ts as u64 / self.timescale as u64) as u32));
+            el.extend_from_slice(&u32b(self.delay));
+            el.extend_from_slice(&[0, 1, 0, 0]);
+            parts.push(bx(b"edts", &full(b"elst", 0, 0, &el)));
+        }
+        parts.push(mdia);
         if self.video.is_none() {
             // nom de la piste (lu par FFmpeg et les lecteurs comme « title »)
             parts.push(bx(b"udta", &bx(b"name", self.name.as_bytes())));
@@ -277,6 +323,8 @@ pub fn write(path: &Path, v: &Video, audio: &[Audio]) -> std::io::Result<()> {
         name: "FlashRec".into(),
         video: Some((v.width, v.height)),
         enabled: true,
+        ctts: v.ctts.clone(),
+        delay: v.delay,
     });
     for (i, a) in audio.iter().enumerate() {
         tracks.push(Track {
@@ -290,6 +338,8 @@ pub fn write(path: &Path, v: &Video, audio: &[Audio]) -> std::io::Result<()> {
             name: a.title.clone(),
             video: None,
             enabled: i == 0,
+            ctts: Vec::new(),
+            delay: 0,
         });
     }
     let ftyp = bx(b"ftyp", &cat(&[b"isom".to_vec(), u32b(512).to_vec(), b"isomiso2avc1mp41".to_vec()]));

@@ -292,7 +292,6 @@ fn encode_video(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, t_in: 
     let fps_i = fps.round().max(1.0) as u32;
     let mut enc = VideoEnc::new_with(&gpu, w, h, fps_i, "high", Some(bits), 0).map_err(|x| format!("encodeur : {x}"))?;
     enc.wait = true;
-    enc.sharpen(sharpen);
     enc.input_bt601(info.bt601);
     // décodage par la carte graphique si possible, sinon par le processeur
     let gpu_dec = Reader::open_gpu(src, &gpu.dev).ok();
@@ -311,6 +310,8 @@ fn encode_video(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, t_in: 
     let size = r.frame_size(st).map_err(e)?;
     // taille réelle de l'image (le décodeur arrondit souvent 1080 → 1088 lignes)
     let shown = (size.0.min(info.width.max(2)), size.1.min(info.height.max(2)));
+    enc.for_source(shown.0, shown.1).map_err(e)?;
+    enc.sharpen(sharpen);
     if t_in > 0.0 {
         r.seek(t_in).map_err(e)?;
     }

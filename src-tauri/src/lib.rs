@@ -67,7 +67,7 @@ fn screenshot_now(core: &Core) {
     });
 }
 
-// ------------------------------------------------------------------ commandes appelÃ©es par l'interface
+// ------------------------------------------------------------------ commandes appelées par l'interface
 #[tauri::command]
 fn get_config(core: State<Core>) -> Map<String, Value> {
     core.cfg.all()
@@ -81,7 +81,7 @@ fn set_config(core: State<Core>, key: String, value: Value) -> bool {
         "save_seconds" => core.rec.set_audio_seconds(),
         "record_mic" => core.rec.apply_mic(),
         "screenshot_hotkey" => core.keys.set(1, value.as_str().unwrap_or_default()),
-        // ces rÃ©glages changent la capture : on relance l'enregistrement
+        // ces réglages changent la capture : on relance l'enregistrement
         "fps" | "quality" | "codec" | "monitor" | "capture_mode" | "capture_exe" => {
             if core.rec.is_running() {
                 core.rec.start();
@@ -143,7 +143,7 @@ fn open_captures(core: State<Core>) {
     let _ = std::process::Command::new("explorer").arg(d).spawn();
 }
 
-// ------------------------------------------------------------------ captures d'Ã©cran
+// ------------------------------------------------------------------ captures d'écran
 #[derive(serde::Serialize)]
 struct CaptureInfo {
     path: String,
@@ -158,7 +158,7 @@ fn captures_path(core: &Core) -> std::path::PathBuf {
     d
 }
 
-/// VÃ©rifie que le fichier est bien une capture (dans le dossier Captures).
+/// Vérifie que le fichier est bien une capture (dans le dossier Captures).
 fn in_captures(core: &Core, path: &str) -> Result<std::path::PathBuf, String> {
     let p = std::path::PathBuf::from(path);
     if p.parent() != Some(captures_path(core).as_path()) {
@@ -211,7 +211,7 @@ fn delete_capture(core: State<Core>, path: String) -> Result<(), String> {
     if library::recycle(&p) { Ok(()) } else { Err("Impossible de supprimer la capture".into()) }
 }
 
-// ------------------------------------------------------------------ bibliothÃ¨que
+// ------------------------------------------------------------------ bibliothèque
 #[tauri::command(async)]
 fn list_clips(core: State<Core>, folder: Option<String>) -> Vec<library::ClipInfo> {
     library::list_clips(&core.cfg.clips_dir(), folder.as_deref())
@@ -273,11 +273,11 @@ fn copy_clip(path: String) -> bool {
     screenshot::copy_files_to_clipboard(&[std::path::PathBuf::from(path)])
 }
 
-// ------------------------------------------------------------------ rÃ©glages
+// ------------------------------------------------------------------ réglages
 #[derive(serde::Serialize)]
 struct Sources {
     screens: Vec<system::Screen>,
-    apps: Vec<(String, String)>, // (exe, nom affichÃ©)
+    apps: Vec<(String, String)>, // (exe, nom affiché)
 }
 
 #[tauri::command(async)]
@@ -301,7 +301,7 @@ fn rec_sources(core: State<Core>) -> Vec<String> {
     core.rec.active_sources()
 }
 
-// ------------------------------------------------------------------ Ã©diteur
+// ------------------------------------------------------------------ éditeur
 
 #[derive(serde::Serialize)]
 struct EditorData {
@@ -346,7 +346,7 @@ fn export_plan(path: String, settings: editor::ExportSettings) -> Result<editor:
 fn start_job(core: &Core) -> Result<Arc<editor::Job>, String> {
     let mut slot = core.job.lock().unwrap();
     if slot.is_some() {
-        return Err("Un export est dÃ©jÃ  en cours.".into());
+        return Err("Un export est déjà en cours.".into());
     }
     let j = Arc::new(editor::Job::default());
     *slot = Some(j.clone());
@@ -385,7 +385,7 @@ fn cancel_job(core: State<Core>) {
     }
 }
 
-/// Mode auto-test (versions de dÃ©veloppement uniquement) : rien sans FLASHREC_SELFTEST.
+/// Mode auto-test (versions de développement uniquement) : rien sans FLASHREC_SELFTEST.
 #[tauri::command]
 fn selftest_mode() -> String {
     if cfg!(debug_assertions) { std::env::var("FLASHREC_SELFTEST").unwrap_or_default() } else { String::new() }
@@ -434,7 +434,7 @@ fn app_version(app: AppHandle) -> String {
     app.package_info().version.to_string()
 }
 
-// ------------------------------------------------------------------ fonds d'Ã©cran importÃ©s
+// ------------------------------------------------------------------ fonds d'écran importés
 const BG_EXT: [&str; 11] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "mp4", "webm", "mov", "m4v"];
 
 fn backgrounds_dir() -> std::path::PathBuf {
@@ -443,13 +443,13 @@ fn backgrounds_dir() -> std::path::PathBuf {
     d
 }
 
-/// Copie l'image ou la vidÃ©o dans %APPDATA%\FlashRec\backgrounds (elle reste mÃªme si l'originale bouge).
+/// Copie l'image ou la vidéo dans %APPDATA%\FlashRec\backgrounds (elle reste même si l'originale bouge).
 #[tauri::command]
 fn import_background(path: String) -> Result<String, String> {
     let src = std::path::Path::new(&path);
     let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     if !BG_EXT.contains(&ext.as_str()) {
-        return Err("Choisis une image (PNG, JPG, WEBP, GIFâ€¦) ou une vidÃ©o (MP4, WEBM).".into());
+        return Err("Choisis une image (PNG, JPG, WEBP, GIF…) ou une vidéo (MP4, WEBM).".into());
     }
     let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "fond".into());
     let dst = backgrounds_dir().join(format!("{}_{stem}.{ext}", chrono::Local::now().timestamp_millis()));
@@ -478,7 +478,7 @@ fn list_backgrounds() -> Vec<String> {
 fn delete_background(path: String) -> Result<(), String> {
     let p = std::path::Path::new(&path);
     if p.parent() != Some(backgrounds_dir().as_path()) {
-        return Err("Ce fichier n'est pas un fond importÃ©".into());
+        return Err("Ce fichier n'est pas un fond importé".into());
     }
     std::fs::remove_file(p).map_err(|e| e.to_string())
 }
@@ -494,8 +494,8 @@ fn show_main(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default();
-    // une seule copie de FlashRec : relancer l'appli rÃ©-affiche la fenÃªtre existante
-    // (sauf copie de test, en dÃ©veloppement uniquement)
+    // une seule copie de FlashRec : relancer l'appli ré-affiche la fenêtre existante
+    // (sauf copie de test, en développement uniquement)
     if !(cfg!(debug_assertions) && std::env::var("FLASHREC_TEST_DIR").is_ok()) {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)));
     }
@@ -541,7 +541,7 @@ pub fn run() {
                         }
                     };
                     let dir = clips.join("edit");
-                    for name in ["nouveau.mp4", "ancien.mp4"] {
+                    for name in ["nouveau.mp4", "ancien.mp4", "bframes.mp4"] {
                         let p = dir.join(name);
                         let t = std::time::Instant::now();
                         let info = match editor::media_info(&p) {
@@ -568,10 +568,11 @@ pub fn run() {
                             let r = editor::save_edit(&app2, &job, &src, &info, a, b, &tr, true, "high", &clips);
                             log(format!("  sauvegarde {label} : {:?} ({} ms)", r.map(|o| editor::media_info(std::path::Path::new(&o)).map(|i| format!("{:.2}s {} pistes {:?}", i.duration, i.tracks.len(), i.tracks))), t.elapsed().as_millis()));
                         }
-                        for preset in ["discord", "hq"] {
+                        for preset in ["discord", "hq", "custom"] {
                             let s = editor::ExportSettings {
                                 preset: preset.into(), t_in: 0.0, t_out: info.duration, volumes: vec![1.0; info.tracks.len()],
-                                target_mb: if preset == "discord" { 10.0 } else { 0.0 }, height: None, fps: None, priority: "sharp".into(),
+                                target_mb: if preset == "discord" { 10.0 } else { 0.0 },
+                                height: if preset == "custom" { Some(720) } else { None }, fps: None, priority: "sharp".into(),
                                 sharpen: false, codec: "h264".into(), cq: 18,
                             };
                             let t = std::time::Instant::now();
@@ -605,9 +606,9 @@ pub fn run() {
                     log(format!("capture : {:?} en {} ms", screenshot::take(&shots, 0, 0), t.elapsed().as_millis()));
                 });
             }
-            // lancÃ© avec Windows : discret, seulement l'icÃ´ne prÃ¨s de l'horloge
+            // lancé avec Windows : discret, seulement l'icône près de l'horloge
             if cfg!(debug_assertions) && std::env::var("FLASHREC_SELFTEST").is_ok() {
-                // auto-test : fenÃªtre hors de l'Ã©cran, sans prendre le clavier ni apparaÃ®tre dans la barre des tÃ¢ches
+                // auto-test : fenêtre hors de l'écran, sans prendre le clavier ni apparaître dans la barre des tâches
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.set_focusable(false);
                     let _ = w.set_skip_taskbar(true);
@@ -618,10 +619,10 @@ pub fn run() {
                 show_main(app.handle());
             }
 
-            // icÃ´ne Ã  cÃ´tÃ© de l'horloge : FlashRec continue d'enregistrer quand la fenÃªtre est fermÃ©e
+            // icône à côté de l'horloge : FlashRec continue d'enregistrer quand la fenêtre est fermée
             let open = MenuItem::with_id(app, "open", "Ouvrir FlashRec", true, None::<&str>)?;
             let save = MenuItem::with_id(app, "save", "Sauvegarder un clip", true, None::<&str>)?;
-            let shot = MenuItem::with_id(app, "shot", "Capture d'Ã©cran", true, None::<&str>)?;
+            let shot = MenuItem::with_id(app, "shot", "Capture d'écran", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quitter", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &save, &shot, &quit])?;
             TrayIconBuilder::with_id("main")
@@ -648,7 +649,7 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Ã— : on cache la fenÃªtre, l'enregistrement continue
+            // × : on cache la fenêtre, l'enregistrement continue
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();

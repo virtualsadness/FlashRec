@@ -1,5 +1,5 @@
 //! Encodeur H.264 de Windows (Media Foundation) : celui de la carte graphique (NVIDIA, AMD, Intel),
-//! ou Ã  dÃ©faut l'encodeur logiciel de Windows (en 720p 30 i/s pour rester lÃ©ger).
+//! ou à défaut l'encodeur logiciel de Windows (en 720p 30 i/s pour rester léger).
 
 use std::mem::ManuallyDrop;
 
@@ -13,7 +13,7 @@ use windows::core::{GUID, Interface, PWSTR, Result};
 
 use super::capture::Gpu;
 
-/// Une image encodÃ©e (H.264 Â« Annex B Â»). `t` = heure (secondes, horloge de FlashRec).
+/// Une image encodée (H.264 « Annex B »). `t` = heure (secondes, horloge de FlashRec).
 pub struct Packet {
     pub t: f64,
     pub key: bool,
@@ -62,7 +62,7 @@ fn friendly(a: &IMFActivate) -> String {
     "Encodeur H.264".into()
 }
 
-/// Lit le contenu d'un Ã©chantillon Media Foundation.
+/// Lit le contenu d'un échantillon Media Foundation.
 pub fn sample_bytes(s: &IMFSample) -> Result<Vec<u8>> {
     unsafe {
         let b = s.ConvertToContiguousBuffer()?;
@@ -88,7 +88,7 @@ pub fn take_output(mft: &IMFTransform, min_size: u32, out: &mut Vec<(i64, Vec<u8
     loop {
         match take_output_once(mft, min_size, out)? {
             Some(r) => return Ok(r),
-            None => continue, // format changÃ© : on redemande la mÃªme sortie
+            None => continue, // format changé : on redemande la même sortie
         }
     }
 }
@@ -125,7 +125,31 @@ fn take_output_once(mft: &IMFTransform, min_size: u32, out: &mut Vec<(i64, Vec<u
     }
 }
 
-/// Conversion BGRA (taille quelconque) â†’ NV12 (taille de la vidÃ©o) par la carte, en gardant les proportions.
+/// Conversion BGRA (taille quelconque) → NV12 (taille de la vidéo) par la carte, en gardant les proportions.
+/// Espaces de couleurs de l'entrée (si donné) et de la sortie. Les anciens « bitfields » (0 = RGB plein,
+/// 0x10 = YUV BT.601 TV, 0x14 = YUV BT.709 TV) sont aussi donnés par la méthode récente de Windows :
+/// avec l'ancienne seule, certains pilotes délavent l'image quand ils la redimensionnent.
+fn set_cs(vctx: &ID3D11VideoContext, vp: &ID3D11VideoProcessor, stream: Option<u32>, output: u32) {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let dx = |b: u32| match b {
+        0x10 => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+        0x14 => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+        _ => DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+    };
+    unsafe {
+        if let Some(b) = stream {
+            vctx.VideoProcessorSetStreamColorSpace(vp, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: b });
+        }
+        vctx.VideoProcessorSetOutputColorSpace(vp, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: output });
+        if let Ok(v1) = vctx.cast::<ID3D11VideoContext1>() {
+            if let Some(b) = stream {
+                v1.VideoProcessorSetStreamColorSpace1(vp, 0, dx(b));
+            }
+            v1.VideoProcessorSetOutputColorSpace1(vp, dx(output));
+        }
+    }
+}
+
 struct Conv {
     vctx: ID3D11VideoContext,
     vdev: ID3D11VideoDevice,
@@ -134,20 +158,38 @@ struct Conv {
     input: Option<((usize, u32), ID3D11VideoProcessorInputView)>,
     outputs: Vec<ID3D11VideoProcessorOutputView>,
     bt601: bool,
+    targets: Vec<ID3D11Texture2D>,
+    /// taille d'entrée et de sortie annoncées au processeur vidéo (il choisit son filtre d'après elles)
+    sizes: (u32, u32, u32, u32),
+    quality: bool,
+    /// espace de couleurs de sortie (0x14 = BT.709 TV, ce que reçoit l'encodeur)
+    out_cs: u32,
 }
 
 impl Conv {
     fn new(gpu: &Gpu, w: u32, h: u32, targets: &[ID3D11Texture2D]) -> Result<Conv> {
+        let vdev: ID3D11VideoDevice = gpu.dev.cast()?;
+        let vctx: ID3D11VideoContext = gpu.ctx.cast()?;
+        let (en, vp, outputs) = Self::build(&vdev, &vctx, (w, h, w, h), false, targets)?;
+        Ok(Conv { vctx, vdev, en, vp, input: None, outputs, bt601: false, targets: targets.to_vec(), sizes: (w, h, w, h), quality: false, out_cs: 0x14 })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build(
+        vdev: &ID3D11VideoDevice,
+        vctx: &ID3D11VideoContext,
+        (iw, ih, w, h): (u32, u32, u32, u32),
+        quality: bool,
+        targets: &[ID3D11Texture2D],
+    ) -> Result<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor, Vec<ID3D11VideoProcessorOutputView>)> {
         unsafe {
-            let vdev: ID3D11VideoDevice = gpu.dev.cast()?;
-            let vctx: ID3D11VideoContext = gpu.ctx.cast()?;
             let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                InputWidth: w,
-                InputHeight: h,
+                InputWidth: iw,
+                InputHeight: ih,
                 OutputWidth: w,
                 OutputHeight: h,
-                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                Usage: if quality { D3D11_VIDEO_USAGE_OPTIMAL_QUALITY } else { D3D11_VIDEO_USAGE_PLAYBACK_NORMAL },
                 ..Default::default()
             };
             let en = vdev.CreateVideoProcessorEnumerator(&desc)?;
@@ -162,13 +204,23 @@ impl Conv {
                 vdev.CreateVideoProcessorOutputView(t, &en, &od, Some(&mut v))?;
                 outputs.push(v.unwrap());
             }
-            // RGB plein â†’ YUV BT.709 Â« TV Â» (ce qu'attendent les lecteurs vidÃ©o)
-            vctx.VideoProcessorSetStreamColorSpace(&vp, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
-            vctx.VideoProcessorSetOutputColorSpace(&vp, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0x14 });
+            // RGB plein → YUV BT.709 « TV » (ce qu'attendent les lecteurs vidéo)
+            set_cs(vctx, &vp, Some(0), 0x14);
             vctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
-            Ok(Conv { vctx, vdev, en, vp, input: None, outputs, bt601: false })
+            Ok((en, vp, outputs))
         }
+    }
+
+    /// Export : processeur vidéo prévu pour la vraie taille de la source et réglé « qualité ».
+    fn prepare(&mut self, sw: u32, sh: u32, quality: bool) -> Result<()> {
+        let sizes = (sw, sh, self.sizes.2, self.sizes.3);
+        if sizes == self.sizes && quality == self.quality {
+            return Ok(());
+        }
+        let (en, vp, outputs) = Self::build(&self.vdev, &self.vctx, sizes, quality, &self.targets)?;
+        (self.en, self.vp, self.outputs, self.sizes, self.quality, self.input) = (en, vp, outputs, sizes, quality, None);
+        Ok(())
     }
 
     fn blt(&mut self, src: &ID3D11Texture2D, slice: u32, sw: u32, sh: u32, target: usize, w: u32, h: u32) -> Result<()> {
@@ -191,9 +243,9 @@ impl Conv {
                     (true, false) => 0x14,
                     _ => 0,
                 };
-                self.vctx.VideoProcessorSetStreamColorSpace(&self.vp, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: cs });
+                set_cs(&self.vctx, &self.vp, Some(cs), self.out_cs);
             }
-            // garde les proportions (bandes noires si la fenÃªtre n'a pas la mÃªme forme)
+            // garde les proportions (bandes noires si la fenêtre n'a pas la même forme)
             let s = (w as f64 / sw as f64).min(h as f64 / sh as f64);
             let (dw, dh) = ((sw as f64 * s).round() as i32, (sh as f64 * s).round() as i32);
             let (dx, dy) = ((w as i32 - dw) / 2, (h as i32 - dh) / 2);
@@ -219,6 +271,9 @@ const POOL: usize = 8;
 
 pub struct VideoEnc {
     gpu: Gpu,
+    /// sources BT.601 à réduire : réduction d'abord (sans changer les couleurs), conversion ensuite.
+    /// Faire les deux d'un coup délave l'image sur certains pilotes.
+    pre: Option<(Conv, ID3D11Texture2D)>,
     mft: IMFTransform,
     events: Option<IMFMediaEventGenerator>,
     need: u32,
@@ -239,7 +294,7 @@ pub struct VideoEnc {
     pub wait: bool,
 }
 
-/// DÃ©bit visÃ© selon la qualitÃ© choisie (bits par pixel et par image).
+/// Débit visé selon la qualité choisie (bits par pixel et par image).
 pub fn bitrate(w: u32, h: u32, fps: u32, quality: &str) -> u32 {
     let bpp = match quality {
         "balanced" => 0.07,
@@ -255,7 +310,7 @@ fn even(v: u32) -> u32 {
 
 impl VideoEnc {
     /// Essaie les encodeurs de la carte graphique, puis celui de Windows.
-    /// Renvoie la taille rÃ©ellement utilisÃ©e (le logiciel est limitÃ© Ã  720p 30 i/s).
+    /// Renvoie la taille réellement utilisée (le logiciel est limité à 720p 30 i/s).
     pub fn new(gpu: &Gpu, w: u32, h: u32, fps: u32, quality: &str, skip_hw: usize) -> Result<VideoEnc> {
         Self::new_with(gpu, w, h, fps, quality, None, skip_hw)
     }
@@ -271,12 +326,12 @@ impl VideoEnc {
             match Self::open(gpu, a, true, w, h, fps, quality, bits) {
                 Ok(e) => return Ok(e),
                 Err(e) => {
-                    crate::recorder::log_event(&format!("encodeur {} refusÃ© : {e}", friendly(a)));
+                    crate::recorder::log_event(&format!("encodeur {} refusé : {e}", friendly(a)));
                     last = e;
                 }
             }
         }
-        // secours : encodeur logiciel de Windows, rÃ©glÃ© lÃ©ger
+        // secours : encodeur logiciel de Windows, réglé léger
         let sw = unsafe {
             enum_mfts(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, MFMediaType_Video, MFVideoFormat_NV12, MFVideoFormat_H264)
         };
@@ -309,6 +364,29 @@ impl VideoEnc {
                 manager = Some(m);
             }
             let rate = bits.unwrap_or_else(|| bitrate(w, h, fps, quality));
+            let settings = || {
+                if let Ok(api) = mft.cast::<ICodecAPI>() {
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &var_u32(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32));
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var_u32(rate));
+                    let export = bits.is_some();
+                    // enregistrement : une image clé par seconde (on peut couper le clip n'importe où) ;
+                    // export : images clés espacées, qui coûtent cher quand le poids est limité
+                    let gop = if export { fps * 10 } else { fps };
+                    let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &var_u32(gop));
+                    // pas d'images B : l'encodeur NVIDIA de Windows ne les gère pas, et celles d'AMD/Intel ne sont pas testées
+                    let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &var_u32(0));
+                    if export {
+                        // petit débit (Discord) : l'encodeur prend son temps, ça reste rapide ; au-delà, peu de gain et 2× plus lent
+                        if rate < 4_000_000 {
+                            let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &var_u32(100));
+                        }
+                        let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &var_u32(1));
+                        let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &var_u32(0));
+                        let _ = api.SetValue(&CODECAPI_AVEncCommonLowLatency, &var_u32(0));
+                    }
+                }
+            };
+            settings();
             let ot = MFCreateMediaType()?;
             ot.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             ot.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
@@ -329,12 +407,7 @@ impl VideoEnc {
             it.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
             it.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             mft.SetInputType(0, &it, 0)?;
-            if let Ok(api) = mft.cast::<ICodecAPI>() {
-                let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &var_u32(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32));
-                let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var_u32(rate));
-                let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &var_u32(fps)); // une image clÃ© par seconde
-                let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &var_u32(0));
-            }
+            settings();
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             let events = if hw { Some(mft.cast::<IMFMediaEventGenerator>()?) } else { None };
@@ -344,6 +417,7 @@ impl VideoEnc {
             let name = friendly(a);
             Ok(VideoEnc {
                 gpu: gpu.clone(),
+                pre: None,
                 mft,
                 events,
                 need: 0,
@@ -365,7 +439,7 @@ impl VideoEnc {
         }
     }
 
-    /// Encode une image (texture BGRA de taille sw Ã— sh) prise Ã  l'heure `t`.
+    /// Encode une image (texture BGRA de taille sw × sh) prise à l'heure `t`.
     pub fn encode(&mut self, src: &ID3D11Texture2D, sw: u32, sh: u32, t: f64, out: &mut Vec<Packet>) -> Result<()> {
         self.encode_slice(src, 0, sw, sh, t, out)
     }
@@ -386,7 +460,22 @@ impl VideoEnc {
             }
             let i = self.idx;
             self.idx = (self.idx + 1) % POOL;
-            self.conv.blt(src, slice, sw, sh, i, self.w, self.h)?;
+            if self.conv.bt601 && (sw, sh) != (self.w, self.h) {
+                if self.pre.is_none() {
+                    let tex = self.gpu.texture(self.w, self.h, DXGI_FORMAT_NV12, false)?;
+                    let mut c = Conv::new(&self.gpu, self.w, self.h, std::slice::from_ref(&tex))?;
+                    c.prepare(sw, sh, true)?;
+                    c.bt601 = true;
+                    c.out_cs = 0x10;
+                    self.pre = Some((c, tex));
+                }
+                let (c, tex) = self.pre.as_mut().unwrap();
+                c.blt(src, slice, sw, sh, 0, self.w, self.h)?;
+                let tex = tex.clone();
+                self.conv.blt(&tex, 0, self.w, self.h, i, self.w, self.h)?;
+            } else {
+                self.conv.blt(src, slice, sw, sh, i, self.w, self.h)?;
+            }
             let sample = MFCreateSample()?;
             if self.hw {
                 let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &self.pool[i], 0, false)?;
@@ -469,6 +558,11 @@ impl VideoEnc {
         self.conv.input = None;
     }
 
+    /// Export : réduction d'image soignée, pour une source de taille sw × sh (avant `sharpen`).
+    pub fn for_source(&mut self, sw: u32, sh: u32) -> Result<()> {
+        self.conv.prepare(sw, sh, true)
+    }
+
     /// Netteté renforcée par la carte graphique (si elle sait le faire).
     pub fn sharpen(&self, on: bool) {
         unsafe {
@@ -483,7 +577,7 @@ impl VideoEnc {
         }
     }
 
-    /// Lit les messages de l'encodeur de la carte (il rÃ©clame des images / en rend).
+    /// Lit les messages de l'encodeur de la carte (il réclame des images / en rend).
     unsafe fn pump(&mut self) -> Result<()> {
         unsafe {
             let Some(ev) = self.events.clone() else { return Ok(()) };
