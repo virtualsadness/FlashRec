@@ -1,5 +1,14 @@
 [
   {
+    "version": "2.1.2",
+    "date": "2026-12-09",
+    "title": "Exports Discord plus nets",
+    "items": [
+      "Exports Discord des anciens clips : couleurs et contraste fidèles, image plus nette",
+      "Sauvegarde des vidéos venant d'autres applis corrigée"
+    ]
+  },
+  {
     "version": "2.1.1",
     "date": "2026-12-09",
     "title": "Mises à jour plus simples",

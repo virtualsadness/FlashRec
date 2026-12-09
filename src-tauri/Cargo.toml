@@ -1,6 +1,6 @@
 [package]
 name = "flashrec"
-version = "2.1.1"
+version = "2.1.2"
 description = "FlashRec : enregistreur replay pour Windows"
 authors = ["FlashRec"]
 edition = "2024"
