@@ -173,10 +173,7 @@ export function initPerso(ctx: Ctx) {
           ${isVideo(it.v) ? `<span class="pz-badge">${icon("play", 11)}Vidéo</span>` : ""}
           ${used ? `<span class="pz-used">${icon("check", 12)}Utilisé</span>` : ""}
         </div>
-        <div class="pz-name"><b></b>${used ? "<span>Appliqué</span>" : ""}</div>
-        <div class="pz-cat"></div>`;
-      (card.querySelector(".pz-name b") as HTMLElement).textContent = it.name;
-      (card.querySelector(".pz-cat") as HTMLElement).textContent = it.cat;
+`;
       // aperçu animé au survol pour les vidéos
       if (isVideo(it.v)) {
         const img = card.querySelector(".pz-img") as HTMLElement;

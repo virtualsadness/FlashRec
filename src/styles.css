@@ -446,15 +446,15 @@ body.has-bg .seg { background: var(--glass-in); border-color: var(--glass-line);
 .tab.on { color: var(--text); border-bottom-color: var(--text); }
 .pz-filters { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
 .pz-filters select { flex: 0 0 190px; }
-.pz-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 18px 16px; }
+.pz-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
 .pz-card { cursor: pointer; }
 .pz-img {
   position: relative; aspect-ratio: 16 / 9; border-radius: 12px; overflow: hidden; background: var(--surface3) center / cover no-repeat;
-  border: 2px solid transparent; transition: border-color .15s, transform .15s;
+  outline: 2px solid transparent; outline-offset: 2px; transition: outline-color .15s, transform .15s;
 }
 .pz-img video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
-.pz-card:hover .pz-img { border-color: color-mix(in srgb, var(--accent) 70%, transparent); transform: translateY(-2px); }
-.pz-card.used .pz-img { border-color: var(--accent); }
+.pz-card:hover .pz-img { outline-color: color-mix(in srgb, var(--accent) 55%, transparent); transform: translateY(-2px); }
+.pz-card.used .pz-img { outline-color: var(--accent); }
 .pz-badge, .pz-used {
   position: absolute; display: flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
   background: rgba(0, 0, 0, .62); color: #fff; backdrop-filter: blur(6px);
