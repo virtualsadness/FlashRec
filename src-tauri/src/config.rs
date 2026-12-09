@@ -59,6 +59,27 @@ fn config_file() -> PathBuf {
     appdata_dir().join("config.json")
 }
 
+/// Écrit un fichier sans risque de le perdre : nouveau contenu dans un fichier à côté, puis échange.
+/// L'ancienne version reste en « .bak ». Si l'appli est coupée en pleine écriture (mise à jour, PC qui s'éteint),
+/// le fichier d'origine est intact.
+pub fn write_safe(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, data)?;
+    if path.exists() {
+        let _ = fs::copy(path, path.with_extension("json.bak"));
+    }
+    fs::rename(&tmp, path)
+}
+
+/// Lit un JSON ; s'il est abîmé ou vide, reprend la copie « .bak ».
+pub fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
+    let parse = |p: std::path::PathBuf| fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<T>(t.trim_start_matches('\u{feff}')).ok());
+    parse(path.to_path_buf()).or_else(|| parse(path.with_extension("json.bak")))
+}
+
 pub struct Config {
     data: Mutex<Map<String, Value>>,
 }
@@ -66,12 +87,10 @@ pub struct Config {
 impl Config {
     pub fn load() -> Self {
         let mut data = defaults();
-        if let Ok(txt) = fs::read_to_string(config_file()) {
-            if let Ok(Value::Object(saved)) = serde_json::from_str::<Value>(txt.trim_start_matches('\u{feff}')) {
-                for (k, v) in saved {
-                    if data.contains_key(&k) {
-                        data.insert(k, v);
-                    }
+        if let Some(Value::Object(saved)) = read_json::<Value>(&config_file()) {
+            for (k, v) in saved {
+                if data.contains_key(&k) {
+                    data.insert(k, v);
                 }
             }
         }
@@ -105,8 +124,7 @@ impl Config {
             return false;
         }
         d.insert(key.to_string(), value);
-        let _ = fs::create_dir_all(appdata_dir());
-        let _ = fs::write(config_file(), serde_json::to_string_pretty(&*d).unwrap_or_default());
+        let _ = write_safe(&config_file(), serde_json::to_string_pretty(&*d).unwrap_or_default().as_bytes());
         true
     }
 
@@ -119,5 +137,26 @@ impl Config {
         };
         let _ = fs::create_dir_all(&p);
         p
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reglages_recuperes_si_fichier_abime() {
+        let dir = std::env::temp_dir().join(format!("flashrec-cfg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let f = dir.join("config.json");
+        write_safe(&f, br#"{"bg_image":"builtin:w012","bg_blur":0}"#).unwrap();
+        write_safe(&f, br#"{"bg_image":"builtin:w012","bg_blur":3}"#).unwrap();
+        assert_eq!(read_json::<Value>(&f).unwrap()["bg_blur"], 3);
+        // appli coupée en pleine écriture : fichier vide
+        fs::write(&f, b"").unwrap();
+        let v = read_json::<Value>(&f).expect("copie de secours");
+        assert_eq!(v["bg_image"], "builtin:w012");
+        assert!(!dir.join("config.json.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

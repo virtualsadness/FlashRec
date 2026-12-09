@@ -30,7 +30,7 @@ fn account_file() -> std::path::PathBuf {
 }
 
 pub fn current() -> Option<Account> {
-    std::fs::read_to_string(account_file()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
+    crate::config::read_json(&account_file())
 }
 
 pub fn logout() {
@@ -178,7 +178,7 @@ pub fn login(client_id: &str, open_url: impl Fn(&str)) -> Result<Account, String
                 return match fetch_profile(&token) {
                     Ok(acc) => {
                         respond(&stream, "text/plain", "ok");
-                        let _ = std::fs::write(account_file(), serde_json::to_string_pretty(&acc).unwrap_or_default());
+                        let _ = crate::config::write_safe(&account_file(), serde_json::to_string_pretty(&acc).unwrap_or_default().as_bytes());
                         Ok(acc)
                     }
                     Err(e) => {

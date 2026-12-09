@@ -41,11 +41,11 @@ fn index_file() -> PathBuf {
 }
 
 pub fn index() -> Map<String, Value> {
-    std::fs::read_to_string(index_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    crate::config::read_json(&index_file()).unwrap_or_default()
 }
 
 fn save_index(m: &Map<String, Value>) {
-    let _ = std::fs::write(index_file(), serde_json::to_string(m).unwrap_or_default());
+    let _ = crate::config::write_safe(&index_file(), serde_json::to_string(m).unwrap_or_default().as_bytes());
 }
 
 /// Clé d'un clip : « nom.mp4 » à la racine, « Dossier/nom.mp4 » dans un dossier.
