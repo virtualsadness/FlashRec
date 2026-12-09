@@ -916,3 +916,15 @@ body.light .nt-ico { background: rgba(0, 0, 0, .06); }
 #nt-list::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .18); border-radius: 3px; }
 #nt-list::-webkit-scrollbar-track { background: transparent; }
 body.light #nt-list::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, .2); }
+
+/* ================================================================== flou à 0 : panneaux transparents, sans verre */
+body.clear-glass #sidebar, body.clear-glass #titlebar, body.clear-glass .card, body.clear-glass .pz-cur,
+body.clear-glass .ab-hero, body.clear-glass .ab-new, body.clear-glass .ab-rel, body.clear-glass .clip, body.clear-glass .cap,
+body.clear-glass .swatch, body.clear-glass .search, body.clear-glass select, body.clear-glass input[type=text],
+body.clear-glass .stepper, body.clear-glass .chip, body.clear-glass .recmenu, body.clear-glass #dock .iconbtn {
+  background: transparent !important; backdrop-filter: none !important; box-shadow: none !important;
+}
+body.clear-glass .clip:hover, body.clear-glass .cap:hover { background: rgba(255, 255, 255, .06) !important; }
+body.light.clear-glass .clip:hover, body.light.clear-glass .cap:hover { background: rgba(0, 0, 0, .05) !important; }
+/* le texte reste lisible sur l'image */
+body.clear-glass #sidebar, body.clear-glass #titlebar, body.clear-glass .card, body.clear-glass .pz-cur { text-shadow: var(--title-shadow); }

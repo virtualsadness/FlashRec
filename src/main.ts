@@ -76,6 +76,8 @@ function applyBackground() {
     vid.pause(); vid.removeAttribute("src"); vid.dataset.src = ""; vid.load(); vid.style.display = "none";
   }
   const blur = Number(cfg.bg_blur ?? 4);
+  // flou à 0 : le fond reste net partout, menus et panneaux compris (transparents, sans verre)
+  document.body.classList.toggle("clear-glass", on && blur === 0);
   bg.style.filter = blur ? `blur(${blur}px)` : "";
   bg.style.inset = `${-blur * 2}px`;
   const d = Number(cfg.bg_dim ?? 55) / 100;
