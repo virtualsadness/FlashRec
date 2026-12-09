@@ -250,5 +250,5 @@ export async function initAccount(t: (t: string, ms?: number) => void) {
   const b = document.querySelector<HTMLElement>("#btn-upd");
   if (b) b.onclick = () => checkUpdate(true);
   setTimeout(() => checkUpdate(false).then(() => { started = true; }), 4000);
-  setInterval(() => checkUpdate(false), 3 * 60_000); // toutes les 3 min : le bouton et la notification arrivent sans relancer
+  setInterval(() => checkUpdate(false), 20 * 60_000); // toutes les 20 min : le bouton et la notification arrivent sans relancer
 }
