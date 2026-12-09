@@ -1,0 +1,888 @@
+// Éditeur dans la fenêtre principale : lecture, découpe, son par piste, sauvegarde, envoi Discord.
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { icon } from "./icons";
+
+type Info = { duration: number; width: number; height: number; fps: number; tracks: string[]; size: number; mtime: number };
+type Plan = { mode: string; dur: number; text: string };
+type TrackState = { vol: number; muted: boolean };
+type Snap = { tin: number; tout: number; tracks: TrackState[] };
+
+export type EditorCtx = {
+  toast: (t: string, ms?: number) => void;
+  cfg: () => Record<string, any>;
+  setCfg: (k: string, v: unknown) => Promise<void>;
+  onClose: () => void;
+  onChanged: () => void; // bibliothèque / exports à rafraîchir
+};
+
+const RULER_H = 22, FRAMES_H = 46, LANE_H = 46;
+const COLORS: Record<string, string> = { FiveM: "#ff9a3c", "GTA V": "#ff9a3c", Discord: "#7983f5", Micro: "#3ddc84", "Son du PC": "#5cc8ff" };
+const PALETTE = ["#f5c542", "#e66bd5", "#4fd1c5", "#f78c6b", "#a3e635"];
+const trackColor = (n: string, i: number) => COLORS[n] ?? PALETTE[i % PALETTE.length];
+const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+const fmtTime = (s: number) => {
+  s = Math.max(0, s);
+  const m = Math.floor(s / 60), r = s - m * 60;
+  return `${String(m).padStart(2, "0")}:${r.toFixed(1).padStart(4, "0")}`;
+};
+
+let ctx: EditorCtx;
+let ed: Editor | null = null;
+
+export const editorOpen = () => !!ed;
+export const _ed = () => ed as any;
+export async function openEditor(path: string) {
+  if (ed && !(await ed.confirmLeave())) return;
+  ed?.destroy();
+  ed = new Editor(path);
+}
+export async function closeEditor(): Promise<boolean> {
+  if (!ed) return true;
+  if (!(await ed.confirmLeave())) return false;
+  ed.destroy();
+  ed = null;
+  return true;
+}
+export function initEditor(c: EditorCtx) {
+  ctx = c;
+  listen<{ pct: number; text: string }>("job-progress", (e) => ed?.progress(e.payload.pct, e.payload.text));
+}
+
+// ------------------------------------------------------------------ petite fenêtre de choix
+function dialog(title: string, body: string, buttons: [string, string, boolean?][]): Promise<string> {
+  return new Promise((resolve) => {
+    const bg = document.createElement("div");
+    bg.className = "modal-bg";
+    bg.innerHTML = `<div class="modal"><h2>${title}</h2><div class="mbody">${body}</div><div class="mbtns"></div></div>`;
+    const row = bg.querySelector(".mbtns")!;
+    for (const [id, label, primary] of buttons) {
+      const b = document.createElement("button");
+      b.className = "btn" + (primary ? " primary" : "");
+      b.textContent = label;
+      b.onclick = () => { bg.remove(); resolve(id); };
+      row.append(b);
+    }
+    bg.onkeydown = (e) => { if (e.key === "Escape") { e.stopPropagation(); bg.remove(); resolve("cancel"); } };
+    document.body.append(bg);
+    (row.querySelector(".primary") as HTMLElement | null)?.focus();
+    bg.tabIndex = -1;
+  });
+}
+
+// ------------------------------------------------------------------ éditeur
+class Editor {
+  path: string;
+  info!: Info;
+  root: HTMLElement;
+  video!: HTMLVideoElement;
+  canvas!: HTMLCanvasElement;
+  dur = 0;
+  tin = 0;
+  tout = 0;
+  tracks: TrackState[] = [];
+  names: string[] = [];
+  peaks: Float32Array[] = [];
+  frames: HTMLImageElement[] = [];
+  audio: AudioContext | null = null;
+  buffers: AudioBuffer[] = [];
+  gains: GainNode[] = [];
+  sources: AudioBufferSourceNode[] = [];
+  audioStart = 0; // position vidéo quand le son a démarré
+  audioT0 = 0; // horloge audio à ce moment
+  undoStack: Snap[] = [];
+  redoStack: Snap[] = [];
+  last!: Snap;
+  busy = false;
+  closed = false;
+  timers: number[] = [];
+  keyHandler: (e: KeyboardEvent) => void;
+  drag: null | "in" | "out" | "head" = null;
+  planTimer = 0;
+
+  constructor(path: string) {
+    this.path = path;
+    this.root = document.querySelector("#page-editor")!;
+    this.root.innerHTML = `<div class="ed-loading">${icon("film", 28)}<span>Ouverture du clip…</span></div>`;
+    document.body.classList.add("editing");
+    this.keyHandler = (e) => this.onKey(e);
+    addEventListener("keydown", this.keyHandler, true);
+    this.load();
+  }
+
+  async load() {
+    try {
+      const d = await invoke<{ info: Info; audio: string[] }>("editor_open", { path: this.path });
+      if (this.closed) return;
+      this.info = d.info;
+      this.names = d.info.tracks;
+      this.dur = this.tout = d.info.duration;
+      this.tin = 0;
+      this.tracks = this.names.map((n) => ({ vol: 100, muted: false && n === "" }));
+      this.build();
+      this.last = this.snapshot();
+      this.loadAudio(d.audio);
+      invoke<string[]>("editor_frames", { path: this.path, duration: this.dur }).then((fs) => {
+        if (this.closed) return;
+        this.frames = fs.map((f) => { const im = new Image(); im.src = convertFileSrc(f); im.onload = () => this.draw(); return im; });
+      });
+    } catch (e) {
+      this.root.innerHTML = `<div class="ed-loading">Impossible d'ouvrir ce clip : ${esc(String(e))}<button class="btn" id="ed-back2">Revenir</button></div>`;
+      (this.root.querySelector("#ed-back2") as HTMLElement).onclick = () => closeEditor().then((ok) => ok && ctx.onClose());
+    }
+  }
+
+  // ---------------------------------------------------------------- interface
+  build() {
+    const cfg = ctx.cfg();
+    this.root.innerHTML = `
+      <div class="ed">
+        <div class="ed-left">
+          <div class="ed-top">
+            <button class="btn ghost" id="ed-back" title="Revenir aux clips (Échap)">${icon("back", 18)}<span>Clips</span></button>
+            <div class="ed-titles"><div class="ed-title" id="ed-title" title="Double-clic pour renommer"></div><div class="sub" id="ed-sub"></div></div>
+            <div class="toolgroup">
+              <button class="iconbtn" id="ed-ren" title="Renommer (F2 ou double-clic sur le titre)">${icon("edit", 18)}</button>
+              <button class="iconbtn" id="ed-dir" title="Afficher dans l'explorateur">${icon("folder", 18)}</button>
+              <button class="iconbtn danger" id="ed-del" title="Mettre le clip à la corbeille">${icon("trash", 18)}</button>
+            </div>
+            <button class="btn primary" id="ed-save" title="Enregistrer la découpe et les réglages de son dans le clip (Ctrl+S)" disabled>${icon("check", 16)}<span>Sauvegarder</span></button>
+          </div>
+          <div class="ed-video" id="ed-vbox"><video id="ed-video" preload="auto" muted playsinline></video>
+            <div class="fs-bar">
+              <button class="playbtn" id="fs-play" title="Lecture / pause (Espace)">${icon("play", 20)}</button>
+              <span class="ed-time" id="fs-time"></span>
+              <div class="fs-seek" id="fs-seek"><div class="fs-sel" id="fs-sel"></div><div class="fs-head" id="fs-head"></div></div>
+              <button class="iconbtn" id="fs-in" title="Début ici (I)">${icon("markin", 20)}</button>
+              <button class="iconbtn" id="fs-out" title="Fin ici (O)">${icon("markout", 20)}</button>
+              <button class="iconbtn" id="fs-exit" title="Quitter le plein écran (Échap ou F)">${icon("shrink", 20)}</button>
+            </div></div>
+          <div class="ed-transport">
+            <button class="playbtn" id="ed-play" title="Lecture / pause (Espace)">${icon("play", 20)}</button>
+            <span class="ed-time" id="ed-time">00:00.0 / 00:00.0</span>
+            <span class="sub" id="ed-sel" style="margin:0"></span>
+            <div class="grow"></div>
+            <div class="toolgroup">
+              <button class="iconbtn" id="ed-undo" title="Annuler (Ctrl+Z)">${icon("undo", 18)}</button>
+              <button class="iconbtn" id="ed-redo" title="Rétablir (Ctrl+Y)">${icon("redo", 18)}</button>
+              <span class="vsep"></span>
+              <button class="txtbtn" id="ed-in" title="Le clip commence à la tête de lecture (I)">${icon("markin", 18)}<span>Début</span></button>
+              <button class="txtbtn" id="ed-out" title="Le clip s'arrête à la tête de lecture (O)">${icon("markout", 18)}<span>Fin</span></button>
+              <span class="vsep"></span>
+              <button class="iconbtn" id="ed-reset" title="Tout garder (annule la découpe)">${icon("reset", 18)}</button>
+              <button class="iconbtn toggle" id="ed-loop" title="Lire la sélection en boucle">${icon("loop", 18)}</button>
+              <span class="vsep"></span>
+              <button class="iconbtn" id="ed-fs" title="Plein écran (F ou double-clic sur la vidéo)">${icon("expand", 18)}</button>
+            </div>
+          </div>
+          <div class="card ed-tl">
+            <div class="ed-heads">
+              <div style="height:${RULER_H}px"></div>
+              <div class="ed-vhead" style="height:${FRAMES_H + 6}px">${icon("film", 16)}<b>Vidéo</b></div>
+              <div id="ed-tracks"></div>
+              <div class="small" id="ed-aload">${this.names.length ? "Chargement des pistes audio…" : "Ce clip n'a pas de son"}</div>
+            </div>
+            <canvas id="ed-canvas"></canvas>
+          </div>
+        </div>
+        <div class="ed-right">
+          <div class="card">
+            <h2>Envoyer</h2><div class="sep"></div>
+            <button class="discord" id="ed-discord" title="Compresse sous la limite Discord puis copie le fichier : Ctrl+V dans Discord (Ctrl+E)">${icon("discord", 20)}<span id="ed-dlabel"></span></button>
+            <div class="sub" id="ed-est" style="margin:8px 0 10px"></div>
+            <div class="row" style="min-height:40px"><label style="width:70px">Priorité</label><select id="ed-prio">
+              <option value="sharp">Netteté (lire pseudos / détails)</option><option value="smooth">Fluidité (60 i/s)</option></select></div>
+            <label class="switch" style="margin:6px 0 4px" title="Filtre CAS (AMD FidelityFX) : image plus nette, utile après compression">
+              <input type="checkbox" id="ed-sharp"><span class="track"></span><span>Améliorer la netteté</span></label>
+            <div class="sep" style="margin:12px 0"></div>
+            <button class="big" data-preset="hq"><b>Haute qualité</b><span>H.264, poids libre</span></button>
+            <button class="big" data-preset="max"><b>Qualité maximale</b><span>très lourd</span></button>
+            <button class="big" data-preset="custom"><b>Personnalisé…</b><span>poids, résolution, 4K</span></button>
+            <div class="small" id="ed-mix" style="margin-top:8px"></div>
+            <div id="ed-prog" style="display:none">
+              <div class="bar"><div id="ed-bar"></div></div>
+              <div class="row" style="min-height:34px"><span class="sub" id="ed-ptext" style="margin:0;flex:1"></span>
+                <button class="btn ghost" id="ed-cancel" style="margin:0">Annuler</button></div>
+            </div>
+            <div id="ed-result" style="display:none">
+              <div class="result">${icon("film", 22)}<div><b id="ed-rname"></b><div class="small" id="ed-rsub"></div></div></div>
+              <div class="row" style="min-height:44px;gap:8px">
+                <button class="btn" id="ed-rcopy" style="margin:0">${icon("copy", 16)}<span>Copier</span></button>
+                <button class="btn" id="ed-rshow" style="margin:0">${icon("folder", 16)}<span>Afficher</span></button></div>
+            </div>
+          </div>
+          <div class="small keys">Espace lecture · I / O début / fin · ← → ±1 s (Maj ±5 s) · , . image par image ·
+            F plein écran · Ctrl+Z annuler · Ctrl+E Discord · M couper le micro · Échap retour</div>
+        </div>
+      </div>`;
+    const $ = <T extends HTMLElement = HTMLElement>(s: string) => this.root.querySelector(s) as T;
+    this.video = $<HTMLVideoElement>("#ed-video");
+    this.canvas = $<HTMLCanvasElement>("#ed-canvas");
+    this.setSource();
+    this.header();
+
+    $("#ed-back").onclick = () => closeEditor().then((ok) => ok && ctx.onClose());
+    $("#ed-ren").onclick = () => this.startRename();
+    $("#ed-title").ondblclick = () => this.startRename();
+    $("#ed-dir").onclick = () => revealItemInDir(this.path);
+    $("#ed-del").onclick = () => this.remove();
+    $("#ed-save").onclick = () => this.saveClicked();
+    $("#ed-play").onclick = () => this.togglePlay();
+    $("#fs-play").onclick = () => this.togglePlay();
+    $("#ed-fs").onclick = () => this.toggleFullscreen();
+    $("#fs-exit").onclick = () => this.toggleFullscreen();
+    $("#fs-in").onclick = () => this.markIn();
+    $("#fs-out").onclick = () => this.markOut();
+    this.video.ondblclick = () => this.toggleFullscreen();
+    this.video.onclick = () => { if (this.fullscreen) this.togglePlay(); };
+    const seekBar = $("#fs-seek");
+    seekBar.onmousedown = (e) => {
+      const r = seekBar.getBoundingClientRect();
+      const mv = (ev: MouseEvent) => this.seek(((ev.clientX - r.left) / r.width) * this.dur);
+      const up = () => { removeEventListener("mousemove", mv); removeEventListener("mouseup", up); };
+      addEventListener("mousemove", mv);
+      addEventListener("mouseup", up);
+      mv(e);
+    };
+    $("#ed-vbox").onmousemove = () => this.wakeBar();
+    $("#ed-undo").onclick = () => this.undo();
+    $("#ed-redo").onclick = () => this.redo();
+    $("#ed-in").onclick = () => this.markIn();
+    $("#ed-out").onclick = () => this.markOut();
+    $("#ed-reset").onclick = () => { this.tin = 0; this.tout = this.dur; this.commit(); this.changed(); };
+    const loop = $("#ed-loop");
+    loop.classList.toggle("on", cfg.editor_loop !== false);
+    loop.onclick = () => { loop.classList.toggle("on"); ctx.setCfg("editor_loop", loop.classList.contains("on")); };
+    const prio = $<HTMLSelectElement>("#ed-prio");
+    prio.value = cfg.discord_priority === "smooth" ? "smooth" : "sharp";
+    prio.onchange = () => { ctx.setCfg("discord_priority", prio.value); this.updatePlan(); };
+    const sharp = $<HTMLInputElement>("#ed-sharp");
+    sharp.checked = !!cfg.sharpen;
+    sharp.onchange = () => { ctx.setCfg("sharpen", sharp.checked); this.updatePlan(); };
+    $("#ed-discord").onclick = () => this.export("discord");
+    this.root.querySelectorAll<HTMLElement>(".big").forEach((b) => (b.onclick = () => (b.dataset.preset === "custom" ? this.exportCustom() : this.export(b.dataset.preset!))));
+    $("#ed-cancel").onclick = () => invoke("cancel_job");
+
+    // pistes
+    const box = $("#ed-tracks");
+    this.names.forEach((n, i) => {
+      const h = document.createElement("div");
+      h.className = "thead";
+      h.style.height = `${LANE_H}px`;
+      h.innerHTML = `<span class="dot" style="background:${trackColor(n, i)}"></span><b title="${esc(n)}">${esc(n)}</b>
+        <input type="range" min="0" max="200" step="5" value="100" title="Volume de la piste (100 % = d'origine)">
+        <span class="pct">100 %</span><button class="mute" title="Couper cette piste">${icon("volume", 16)}</button>`;
+      const r = h.querySelector("input")!, pct = h.querySelector(".pct")!, m = h.querySelector<HTMLButtonElement>(".mute")!;
+      r.oninput = () => { this.tracks[i].vol = Number(r.value); pct.textContent = `${r.value} %`; this.volumesChanged(); };
+      r.onchange = () => this.commit();
+      r.ondblclick = () => { r.value = "100"; r.dispatchEvent(new Event("input")); this.commit(); };
+      m.onclick = () => { this.tracks[i].muted = !this.tracks[i].muted; this.volumesChanged(); this.commit(); };
+      box.append(h);
+    });
+    this.canvas.style.height = `${RULER_H + FRAMES_H + 6 + LANE_H * Math.max(1, this.names.length) + 4}px`;
+
+    // lecture
+    this.video.ontimeupdate = () => this.onPos();
+    this.video.onplay = () => { $("#ed-play").innerHTML = $("#fs-play").innerHTML = icon("pause", 20); this.wakeBar(); this.syncAudio(true); this.tick(); };
+    this.video.onpause = () => { $("#ed-play").innerHTML = $("#fs-play").innerHTML = icon("play", 20); this.wakeBar(); this.stopAudio(); this.draw(); };
+    this.video.onseeked = () => { if (!this.video.paused) this.syncAudio(true); this.onPos(); };
+    this.video.onloadeddata = () => this.onPos();
+    this.timers.push(window.setInterval(() => this.syncAudio(false), 150));
+
+    // timeline
+    this.canvas.onmousedown = (e) => this.tlDown(e);
+    this.canvas.onmousemove = (e) => this.tlHover(e);
+    new ResizeObserver(() => this.draw()).observe(this.canvas);
+    this.changed();
+    this.volumesChanged();
+  }
+
+  setSource(at = 0) {
+    this.video.src = convertFileSrc(this.path) + `?v=${Date.now()}`;
+    this.video.currentTime = at;
+  }
+
+  releaseFile() {
+    this.video.pause();
+    this.video.removeAttribute("src");
+    this.video.load();
+  }
+
+  header() {
+    const i = this.info;
+    const $ = (s: string) => this.root.querySelector(s) as HTMLElement;
+    $("#ed-title").textContent = this.path.split("\\").pop()!.replace(/\.mp4$/i, "");
+    const d = new Date(i.mtime * 1000);
+    const when = `${d.toLocaleDateString("fr-FR")} ${d.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}`;
+    $("#ed-sub").textContent = `${when}  ·  ${Math.round(i.duration)} s  ·  ${i.width}×${i.height} ${Math.round(i.fps)} i/s  ·  ${Math.round(i.size / 1e6)} Mo  ·  ${i.tracks.length ? i.tracks.join(", ") : "pas de son"}`;
+  }
+
+  // ---------------------------------------------------------------- son
+  async loadAudio(files: string[]) {
+    if (!files.length) return;
+    try {
+      this.audio = new AudioContext({ sampleRate: 48000 });
+      this.buffers = await Promise.all(files.map(async (f) => {
+        const r = await fetch(convertFileSrc(f));
+        return this.audio!.decodeAudioData(await r.arrayBuffer());
+      }));
+      if (this.closed) return;
+      this.gains = this.buffers.map(() => { const g = this.audio!.createGain(); g.connect(this.audio!.destination); return g; });
+      this.peaks = this.buffers.map((b) => {
+        const n = 1600, out = new Float32Array(n), ch = [b.getChannelData(0), b.getChannelData(b.numberOfChannels > 1 ? 1 : 0)];
+        const step = b.length / n;
+        for (let i = 0; i < n; i++) {
+          let m = 0;
+          const s0 = Math.floor(i * step), s1 = Math.min(b.length, Math.floor((i + 1) * step));
+          for (let s = s0; s < s1; s += 4) m = Math.max(m, Math.abs(ch[0][s]), Math.abs(ch[1][s]));
+          out[i] = m;
+        }
+        return out;
+      });
+      (this.root.querySelector("#ed-aload") as HTMLElement).style.display = "none";
+      this.volumesChanged();
+      if (!this.video.paused) this.syncAudio(true);
+    } catch (e) {
+      (this.root.querySelector("#ed-aload") as HTMLElement).textContent = `Audio illisible : ${e}`;
+    }
+  }
+
+  vol(i: number) { const t = this.tracks[i]; return t.muted ? 0 : t.vol / 100; }
+
+  stopAudio() {
+    for (const s of this.sources) { try { s.stop(); } catch { /* déjà arrêtée */ } }
+    this.sources = [];
+  }
+
+  syncAudio(force: boolean) {
+    if (!this.audio || !this.buffers.length) return;
+    if (this.video.paused) { if (this.sources.length) this.stopAudio(); return; }
+    const pos = this.video.currentTime;
+    const expected = this.audioStart + (this.audio.currentTime - this.audioT0);
+    if (!force && this.sources.length && Math.abs(expected - pos) < 0.09) return;
+    this.stopAudio();
+    if (this.audio.state === "suspended") this.audio.resume();
+    this.audioStart = pos;
+    this.audioT0 = this.audio.currentTime + 0.02;
+    this.sources = this.buffers.map((b, i) => {
+      const s = this.audio!.createBufferSource();
+      s.buffer = b;
+      s.connect(this.gains[i]);
+      if (pos < b.duration) s.start(this.audioT0, pos);
+      return s;
+    });
+  }
+
+  volumesChanged() {
+    this.gains.forEach((g, i) => (g.gain.value = this.vol(i)));
+    this.root.querySelectorAll<HTMLElement>(".thead").forEach((h, i) => {
+      h.classList.toggle("muted", this.tracks[i].muted);
+      h.querySelector(".mute")!.innerHTML = icon(this.tracks[i].muted ? "mute" : "volume", 16);
+      (h.querySelector(".mute") as HTMLElement).title = this.tracks[i].muted ? "Remettre cette piste" : "Couper cette piste";
+      const r = h.querySelector("input")!;
+      r.value = String(this.tracks[i].vol);
+      h.querySelector(".pct")!.textContent = `${this.tracks[i].vol} %`;
+    });
+    const kept = this.names.filter((_, i) => this.vol(i) > 0.001), cut = this.names.filter((_, i) => this.vol(i) <= 0.001);
+    let t = "Son exporté : " + (kept.length ? kept.join(", ") : "aucun (clip muet)");
+    if (cut.length) t += "  ·  coupé : " + cut.join(", ");
+    (this.root.querySelector("#ed-mix") as HTMLElement).textContent = this.names.length ? t : "";
+    this.draw();
+    this.updateSave();
+    this.updatePlan();
+  }
+
+  // ---------------------------------------------------------------- lecture
+  togglePlay() {
+    if (!this.video.paused) { this.video.pause(); return; }
+    const p = this.video.currentTime;
+    if (p < this.tin || p >= this.tout - 0.05) this.video.currentTime = this.tin;
+    this.video.play();
+  }
+
+  seek(t: number) {
+    this.video.currentTime = Math.max(0, Math.min(this.dur, t));
+    this.onPos();
+  }
+
+  tick() {
+    if (this.closed || this.video.paused) return;
+    this.onPos();
+    requestAnimationFrame(() => this.tick());
+  }
+
+  onPos() {
+    const t = this.video.currentTime;
+    if (!this.video.paused && t >= this.tout) {
+      const loop = this.root.querySelector("#ed-loop")?.classList.contains("on");
+      if (loop) this.video.currentTime = this.tin;
+      else { this.video.pause(); this.video.currentTime = this.tout; }
+    }
+    const el = this.root.querySelector("#ed-time");
+    if (el) el.textContent = `${fmtTime(this.video.currentTime)} / ${fmtTime(this.dur)}`;
+    if (this.fullscreen) {
+      const q = (s: string) => this.root.querySelector(s) as HTMLElement;
+      q("#fs-time").textContent = `${fmtTime(this.video.currentTime)} / ${fmtTime(this.dur)}`;
+      q("#fs-head").style.left = `${(this.video.currentTime / this.dur) * 100}%`;
+      q("#fs-sel").style.left = `${(this.tin / this.dur) * 100}%`;
+      q("#fs-sel").style.width = `${((this.tout - this.tin) / this.dur) * 100}%`;
+    }
+    this.draw();
+  }
+
+  // ---------------------------------------------------------------- plein écran
+  fullscreen = false;
+  barTimer = 0;
+
+  async toggleFullscreen() {
+    this.fullscreen = !this.fullscreen;
+    document.body.classList.toggle("ed-full", this.fullscreen);
+    await getCurrentWindow().setFullscreen(this.fullscreen).catch(() => {});
+    this.wakeBar();
+    this.onPos();
+  }
+
+  /** Les commandes du plein écran se cachent après 2,5 s sans bouger la souris (pendant la lecture). */
+  wakeBar() {
+    const box = this.root.querySelector("#ed-vbox");
+    if (!box) return;
+    box.classList.remove("idle");
+    clearTimeout(this.barTimer);
+    this.barTimer = window.setTimeout(() => {
+      if (this.fullscreen && !this.video.paused) box.classList.add("idle");
+    }, 2500);
+  }
+
+  // ---------------------------------------------------------------- frise
+  x2t(x: number) { return Math.max(0, Math.min(this.dur, (x / this.canvas.clientWidth) * this.dur)); }
+  t2x(t: number) { return (t / this.dur) * this.canvas.clientWidth; }
+
+  hit(e: MouseEvent): "in" | "out" | null {
+    const r = this.canvas.getBoundingClientRect(), x = e.clientX - r.left;
+    if (Math.abs(x - this.t2x(this.tin)) < 8) return "in";
+    if (Math.abs(x - this.t2x(this.tout)) < 8) return "out";
+    return null;
+  }
+
+  tlHover(e: MouseEvent) {
+    if (this.drag) return;
+    this.canvas.style.cursor = this.hit(e) ? "ew-resize" : "pointer";
+  }
+
+  tlDown(e: MouseEvent) {
+    const r = this.canvas.getBoundingClientRect();
+    this.drag = this.hit(e) ?? "head";
+    const wasPlaying = !this.video.paused;
+    if (this.drag !== "head") this.video.pause();
+    const move = (ev: MouseEvent) => {
+      const t = this.x2t(ev.clientX - r.left);
+      if (this.drag === "in") { this.tin = Math.min(t, this.tout - 0.3); this.seek(this.tin); this.changed(); }
+      else if (this.drag === "out") { this.tout = Math.max(t, this.tin + 0.3); this.seek(this.tout); this.changed(); }
+      else this.seek(t);
+    };
+    const up = () => {
+      removeEventListener("mousemove", move);
+      removeEventListener("mouseup", up);
+      if (this.drag !== "head") this.commit();
+      else if (wasPlaying && this.video.paused) this.video.play();
+      this.drag = null;
+    };
+    addEventListener("mousemove", move);
+    addEventListener("mouseup", up);
+    move(e);
+  }
+
+  draw() {
+    const c = this.canvas;
+    if (!c || this.closed) return;
+    const dpr = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
+    if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
+    const g = c.getContext("2d")!;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, W, H);
+    const css = getComputedStyle(document.documentElement);
+    const accent = css.getPropertyValue("--accent").trim(), muted = css.getPropertyValue("--muted").trim();
+    const border = css.getPropertyValue("--border").trim();
+    // règle
+    g.fillStyle = muted;
+    g.font = "10px Segoe UI";
+    const steps = [1, 2, 5, 10, 15, 30, 60, 120];
+    const step = steps.find((s) => (W / this.dur) * s >= 60) ?? 300;
+    for (let t = 0; t <= this.dur; t += step) {
+      const x = this.t2x(t);
+      g.fillRect(x, RULER_H - 7, 1, 6);
+      g.fillText(fmtTime(t).replace(/\.\d$/, ""), x + 3, 11);
+    }
+    // images
+    const fy = RULER_H;
+    g.fillStyle = "#000";
+    g.fillRect(0, fy, W, FRAMES_H);
+    if (this.frames.length) {
+      const fw = W / this.frames.length;
+      this.frames.forEach((im, i) => {
+        if (!im.complete || !im.naturalWidth) return;
+        const ar = im.naturalWidth / im.naturalHeight, sw = Math.min(im.naturalWidth, (fw / FRAMES_H) * im.naturalHeight);
+        g.drawImage(im, (im.naturalWidth - sw) / 2, 0, sw, im.naturalHeight, i * fw, fy, fw + 0.5, FRAMES_H);
+        void ar;
+      });
+    }
+    // pistes
+    this.names.forEach((n, i) => {
+      const y = RULER_H + FRAMES_H + 6 + i * LANE_H;
+      g.fillStyle = "rgba(255,255,255,.03)";
+      g.fillRect(0, y + 3, W, LANE_H - 6);
+      const p = this.peaks[i];
+      if (!p) return;
+      const col = trackColor(n, i), v = this.vol(i), mid = y + LANE_H / 2, amp = (LANE_H - 10) / 2;
+      g.fillStyle = col;
+      g.globalAlpha = v <= 0.001 ? 0.18 : 0.85;
+      for (let x = 0; x < W; x++) {
+        const k = Math.floor((x / W) * p.length);
+        const h = Math.max(0.5, Math.min(1, p[k] * Math.max(v, 0.15)) * amp);
+        g.fillRect(x, mid - h, 1, h * 2);
+      }
+      g.globalAlpha = 1;
+      g.fillStyle = border;
+      g.fillRect(0, y + LANE_H - 1, W, 1);
+    });
+    // hors sélection assombri
+    const xi = this.t2x(this.tin), xo = this.t2x(this.tout);
+    g.fillStyle = "rgba(0,0,0,.62)";
+    g.fillRect(0, RULER_H, xi, H - RULER_H);
+    g.fillRect(xo, RULER_H, W - xo, H - RULER_H);
+    // poignées
+    g.fillStyle = accent;
+    for (const x of [xi, xo]) {
+      g.fillRect(x - 1.5, RULER_H, 3, H - RULER_H);
+      g.beginPath();
+      g.roundRect(x - 5, RULER_H + FRAMES_H / 2 - 12, 10, 24, 3);
+      g.fill();
+    }
+    g.fillRect(xi, RULER_H - 2, xo - xi, 2);
+    // tête de lecture
+    if (this.video) {
+      const xp = this.t2x(this.video.currentTime);
+      g.fillStyle = "#fff";
+      g.fillRect(xp - 1, 0, 2, H);
+      g.beginPath();
+      g.moveTo(xp - 6, 0); g.lineTo(xp + 6, 0); g.lineTo(xp, 8); g.closePath(); g.fill();
+    }
+  }
+
+  // ---------------------------------------------------------------- découpe / historique
+  markIn() { this.tin = Math.min(this.video.currentTime, this.tout - 0.3); this.commit(); this.changed(); }
+  markOut() { this.tout = Math.max(this.video.currentTime, this.tin + 0.3); this.commit(); this.changed(); }
+
+  changed() {
+    const el = this.root.querySelector("#ed-sel");
+    if (el) el.textContent = `Sélection ${fmtTime(this.tin)} → ${fmtTime(this.tout)}  ·  ${(this.tout - this.tin).toFixed(1)} s`;
+    this.draw();
+    this.updateSave();
+    this.updatePlan();
+  }
+
+  snapshot(): Snap { return { tin: this.tin, tout: this.tout, tracks: this.tracks.map((t) => ({ ...t })) }; }
+  same(a: Snap, b: Snap) { return JSON.stringify(a) === JSON.stringify(b); }
+
+  commit() {
+    const cur = this.snapshot();
+    if (this.same(cur, this.last)) return;
+    this.undoStack.push(this.last);
+    if (this.undoStack.length > 100) this.undoStack.shift();
+    this.redoStack = [];
+    this.last = cur;
+    this.updateUndo();
+  }
+
+  apply(s: Snap) {
+    this.tin = s.tin; this.tout = s.tout;
+    this.tracks = s.tracks.map((t) => ({ ...t }));
+    this.last = this.snapshot();
+    this.volumesChanged();
+    this.changed();
+    this.updateUndo();
+    if (this.video.currentTime < this.tin || this.video.currentTime > this.tout) this.seek(this.tin);
+  }
+
+  undo() { if (this.undoStack.length) { this.redoStack.push(this.last); this.apply(this.undoStack.pop()!); } }
+  redo() { if (this.redoStack.length) { this.undoStack.push(this.last); this.apply(this.redoStack.pop()!); } }
+
+  updateUndo() {
+    (this.root.querySelector("#ed-undo") as HTMLButtonElement).disabled = !this.undoStack.length;
+    (this.root.querySelector("#ed-redo") as HTMLButtonElement).disabled = !this.redoStack.length;
+  }
+
+  modified() {
+    return this.tin > 0.05 || this.tout < this.dur - 0.05 || this.tracks.some((t) => t.vol !== 100 || t.muted);
+  }
+
+  updateSave() {
+    const b = this.root.querySelector<HTMLButtonElement>("#ed-save");
+    if (b) b.disabled = !this.modified() || this.busy;
+  }
+
+  // ---------------------------------------------------------------- export
+  settings(preset: string) {
+    const cfg = ctx.cfg();
+    return {
+      preset, t_in: this.tin, t_out: this.tout, volumes: this.names.map((_, i) => this.vol(i)),
+      target_mb: Number(cfg.discord_limit_mb) || 10, height: null as number | null, fps: null as number | null,
+      priority: cfg.discord_priority === "smooth" ? "smooth" : "sharp", sharpen: !!cfg.sharpen, codec: "h264", cq: 18,
+    };
+  }
+
+  updatePlan() {
+    const lbl = this.root.querySelector("#ed-dlabel");
+    if (!lbl) return;
+    const mb = Number(ctx.cfg().discord_limit_mb) || 10;
+    lbl.textContent = `Envoyer sur Discord  ·  ${mb} Mo`;
+    clearTimeout(this.planTimer);
+    this.planTimer = window.setTimeout(async () => {
+      const p = await invoke<Plan>("export_plan", { path: this.path, settings: this.settings("discord") }).catch(() => null);
+      const est = this.root.querySelector("#ed-est");
+      if (!p || !est) return;
+      est.textContent = p.text + (p.dur > 90 && mb <= 10 ? "  —  astuce : coupe le clip pour gagner en netteté" : "");
+    }, 150);
+  }
+
+  setBusy(b: boolean, text = "Préparation…") {
+    this.busy = b;
+    const $ = (s: string) => this.root.querySelector(s) as HTMLElement;
+    $("#ed-prog").style.display = b ? "" : "none";
+    this.root.querySelectorAll<HTMLButtonElement>("#ed-discord, .big").forEach((x) => (x.disabled = b));
+    if (b) { $("#ed-result").style.display = "none"; this.progress(0, text); }
+    this.updateSave();
+  }
+
+  progress(pct: number, text: string) {
+    const bar = this.root.querySelector("#ed-bar") as HTMLElement | null;
+    if (!bar) return;
+    bar.style.width = `${pct}%`;
+    (this.root.querySelector("#ed-ptext") as HTMLElement).textContent = `${text}  ${pct} %`;
+  }
+
+  async export(preset: string, s = this.settings(preset)) {
+    if (this.busy || s.t_out - s.t_in < 0.3) return;
+    this.video.pause();
+    this.setBusy(true);
+    try {
+      const [out, size] = await invoke<[string, number]>("export_clip", { path: this.path, settings: s });
+      if (this.closed) return;
+      this.setBusy(false);
+      const $ = (q: string) => this.root.querySelector(q) as HTMLElement;
+      $("#ed-result").style.display = "";
+      $("#ed-rname").textContent = out.split("\\").pop()!;
+      $("#ed-rsub").textContent = `${(size / 1e6).toFixed(1)} Mo · copié dans le presse-papiers · Ctrl+V dans Discord`;
+      $("#ed-rcopy").onclick = async () => { await invoke("copy_clip", { path: out }); ctx.toast("Copié"); };
+      $("#ed-rshow").onclick = () => revealItemInDir(out);
+      ctx.toast("Prêt : fais Ctrl+V dans Discord");
+      ctx.onChanged();
+    } catch (e) {
+      if (this.closed) return;
+      this.setBusy(false);
+      if (!String(e).includes("annulé")) dialog("Export impossible", esc(String(e)), [["ok", "OK", true]]);
+    }
+  }
+
+  async exportCustom() {
+    const body = `
+      <div class="row"><label>Poids maximum</label><div class="stepper"><input id="cx-mb" type="number" min="0" max="100000" value="0"><span>Mo</span></div></div>
+      <div class="presets" style="margin:0 0 8px 164px">${[0, 10, 25, 50, 100, 500].map((v) => `<button class="preset" data-mb="${v}">${v ? v + " Mo" : "Libre"}</button>`).join("")}</div>
+      <div class="row"><label>Résolution</label><select id="cx-res"><option value="">Auto / source</option><option value="2160">2160p — agrandi 4K (upscale)</option>
+        <option value="1440">1440p</option><option value="1080">1080p</option><option value="900">900p</option><option value="720">720p</option>
+        <option value="540">540p</option><option value="480">480p</option></select></div>
+      <div class="row"><label>Images/s</label><select id="cx-fps"><option value="">Source</option><option value="60">60</option><option value="30">30</option></select></div>
+      <div class="row"><label>Codec (poids libre)</label><select id="cx-codec"><option value="h264">H.264 (compatible partout)</option>
+        <option value="hevc">HEVC (plus léger)</option><option value="av1">AV1 (le plus léger, récent)</option></select></div>
+      <div class="row"><label>Qualité (poids libre)</label><input type="range" id="cx-cq" min="10" max="32" value="18" style="flex:1"><span id="cx-cql" class="small" style="width:120px"></span></div>
+      <label class="switch" style="margin:8px 0"><input type="checkbox" id="cx-sharp" ${ctx.cfg().sharpen ? "checked" : ""}><span class="track"></span><span>Améliorer la netteté</span></label>
+      <div class="small" style="margin-top:6px">Avec un poids maximum, la résolution « Auto » garde l'image la plus lisible possible.
+        L'upscale 4K agrandit et renforce la netteté, mais n'invente pas de détails.</div>`;
+    const p = dialog("Export personnalisé", body, [["cancel", "Annuler"], ["ok", "Exporter", true]]);
+    const m = document.querySelector(".modal")!;
+    const q = <T extends HTMLElement>(s: string) => m.querySelector(s) as T;
+    const cq = q<HTMLInputElement>("#cx-cq"), cql = q<HTMLElement>("#cx-cql");
+    const word = (v: number) => (v <= 13 ? "quasi sans perte" : v <= 17 ? "excellente" : v <= 21 ? "très bonne" : v <= 26 ? "bonne" : "légère");
+    cq.oninput = () => (cql.textContent = `${cq.value} · ${word(Number(cq.value))}`);
+    cq.dispatchEvent(new Event("input"));
+    m.querySelectorAll<HTMLElement>(".preset").forEach((b) => (b.onclick = () => (q<HTMLInputElement>("#cx-mb").value = b.dataset.mb!)));
+    const vals = () => ({
+      mb: Number(q<HTMLInputElement>("#cx-mb").value) || 0, res: q<HTMLSelectElement>("#cx-res").value, fps: q<HTMLSelectElement>("#cx-fps").value,
+      codec: q<HTMLSelectElement>("#cx-codec").value, cq: Number(cq.value), sharp: q<HTMLInputElement>("#cx-sharp").checked,
+    });
+    let v = vals();
+    m.addEventListener("input", () => (v = vals()));
+    m.addEventListener("click", () => (v = vals()));
+    if ((await p) !== "ok") return;
+    const s = this.settings("custom");
+    s.target_mb = v.mb;
+    s.height = v.res ? Number(v.res) : null;
+    s.fps = v.fps ? Number(v.fps) : null;
+    s.codec = v.codec;
+    s.cq = v.cq;
+    s.sharpen = v.sharp;
+    this.export("custom", s);
+  }
+
+  // ---------------------------------------------------------------- sauvegarde
+  async askSave(leaving: boolean): Promise<string> {
+    const btns: [string, string, boolean?][] = [["replace", "Remplacer l'original"], ["copy", "Garder les deux", true]];
+    if (leaving) btns.push(["discard", "Ne pas sauvegarder"]);
+    btns.push(["cancel", "Annuler"]);
+    return dialog(leaving ? "Tu as modifié ce clip" : "Comment sauvegarder ce clip modifié ?",
+      "Remplacer l'original : la version coupée prend sa place.<br>Garder les deux : la version coupée est ajoutée à côté de l'original.", btns);
+  }
+
+  async saveClicked() {
+    if (!this.modified() || this.busy) return;
+    const c = await this.askSave(false);
+    if (c === "replace" || c === "copy") await this.save(c === "replace");
+  }
+
+  async save(replace: boolean): Promise<boolean> {
+    this.video.pause();
+    const pos = this.video.currentTime;
+    if (replace) this.releaseFile();
+    this.setBusy(true, "Sauvegarde du clip…");
+    try {
+      const tracks = this.names.map((name, index) => ({ index, name, volume: this.vol(index) }));
+      const out = await invoke<string>("save_edit", { path: this.path, tIn: this.tin, tOut: this.tout, tracks, replace });
+      this.setBusy(false);
+      ctx.toast(replace ? "Clip remplacé par la version modifiée" : "Version modifiée ajoutée à tes clips");
+      ctx.onChanged();
+      if (!this.closed) { this.path = out; this.reset(); }
+      return true;
+    } catch (e) {
+      this.setBusy(false);
+      if (replace && !this.closed) this.setSource(pos);
+      if (!String(e).includes("annulé")) dialog("Sauvegarde impossible", esc(String(e)), [["ok", "OK", true]]);
+      return false;
+    }
+  }
+
+  /** Recharge le clip (après sauvegarde) : nouvelle durée, pistes, historique vidé. */
+  reset() {
+    this.stopAudio();
+    this.audio?.close();
+    this.audio = null;
+    this.buffers = []; this.gains = []; this.peaks = []; this.frames = [];
+    this.undoStack = []; this.redoStack = [];
+    this.timers.forEach(clearInterval);
+    this.timers = [];
+    this.root.innerHTML = `<div class="ed-loading">${icon("film", 28)}<span>Ouverture du clip…</span></div>`;
+    this.load();
+  }
+
+  async confirmLeave(): Promise<boolean> {
+    if (this.busy) {
+      const c = await dialog("Export en cours", "Arrêter l'export en cours ?", [["stop", "Arrêter"], ["cancel", "Continuer l'export", true]]);
+      if (c !== "stop") return false;
+      await invoke("cancel_job");
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    if (!this.info || !this.modified()) return true;
+    const c = await this.askSave(true);
+    if (c === "cancel") return false;
+    if (c === "discard") return true;
+    return this.save(c === "replace");
+  }
+
+  // ---------------------------------------------------------------- fichier
+  startRename() {
+    const t = this.root.querySelector("#ed-title") as HTMLElement;
+    if (t.querySelector("input")) return;
+    const old = t.textContent!;
+    const inp = document.createElement("input");
+    inp.className = "rename";
+    inp.value = old;
+    t.replaceChildren(inp);
+    inp.focus();
+    inp.select();
+    let done = false;
+    const finish = async (ok: boolean) => {
+      if (done) return;
+      done = true;
+      const name = inp.value.trim();
+      t.textContent = old;
+      if (!ok || !name || name === old) return;
+      if (this.busy) { ctx.toast("Attends la fin de l'export pour renommer."); return; }
+      const pos = this.video.currentTime;
+      this.releaseFile();
+      await new Promise((r) => setTimeout(r, 150));
+      try {
+        this.path = await invoke<string>("rename_clip", { path: this.path, name });
+        ctx.onChanged();
+      } catch (e) { ctx.toast(String(e)); }
+      this.setSource(pos);
+      this.header();
+    };
+    inp.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") finish(true); if (e.key === "Escape") finish(false); };
+    inp.onblur = () => finish(true);
+  }
+
+  async remove() {
+    if ((await dialog("Supprimer", "Mettre ce clip à la corbeille ?", [["cancel", "Annuler"], ["yes", "Mettre à la corbeille", true]])) !== "yes") return;
+    if (this.busy) await invoke("cancel_job");
+    this.releaseFile();
+    await new Promise((r) => setTimeout(r, 150));
+    if (await invoke<boolean>("delete_clip", { path: this.path })) {
+      ctx.onChanged();
+      this.destroy();
+      ed = null;
+      ctx.onClose();
+    } else ctx.toast("Impossible de supprimer le clip");
+  }
+
+  // ---------------------------------------------------------------- clavier
+  onKey(e: KeyboardEvent) {
+    if (!document.querySelector("#page-editor.on") || document.querySelector(".modal-bg")) return;
+    const tag = (e.target as HTMLElement | null)?.tagName ?? "";
+    if ((tag === "INPUT" && (e.target as HTMLInputElement).type !== "range") || tag === "SELECT" || tag === "TEXTAREA") return;
+    if (!this.info) { if (e.key === "Escape") { e.preventDefault(); closeEditor().then((ok) => ok && ctx.onClose()); } return; }
+    const k = e.key, ctrl = e.ctrlKey, frame = 1 / (this.info.fps || 60);
+    const act: Record<string, () => void> = {
+      " ": () => this.togglePlay(),
+      i: () => this.markIn(), I: () => this.markIn(), o: () => this.markOut(), O: () => this.markOut(),
+      ArrowLeft: () => this.seek(this.video.currentTime - (e.shiftKey ? 5 : 1)),
+      ArrowRight: () => this.seek(this.video.currentTime + (e.shiftKey ? 5 : 1)),
+      ",": () => { this.video.pause(); this.seek(this.video.currentTime - frame); },
+      ".": () => { this.video.pause(); this.seek(this.video.currentTime + frame); },
+      Home: () => this.seek(this.tin),
+      m: () => this.toggleMic(), M: () => this.toggleMic(),
+      F2: () => this.startRename(),
+      Escape: () => (this.fullscreen ? this.toggleFullscreen() : closeEditor().then((ok) => ok && ctx.onClose())),
+      f: () => this.toggleFullscreen(), F: () => this.toggleFullscreen(),
+    };
+    let fn: (() => void) | undefined;
+    if (ctrl) {
+      const lk = k.toLowerCase();
+      if (lk === "z" && !e.shiftKey) fn = () => this.undo();
+      else if (lk === "y" || (lk === "z" && e.shiftKey)) fn = () => this.redo();
+      else if (lk === "e") fn = () => this.export("discord");
+      else if (lk === "s") fn = () => this.saveClicked();
+    } else if (!e.altKey) fn = act[k];
+    if (fn) { e.preventDefault(); e.stopPropagation(); fn(); }
+  }
+
+  toggleMic() {
+    const i = this.names.indexOf("Micro");
+    if (i < 0) return;
+    this.tracks[i].muted = !this.tracks[i].muted;
+    this.volumesChanged();
+    this.commit();
+  }
+
+  destroy() {
+    if (this.fullscreen) this.toggleFullscreen();
+    this.closed = true;
+    removeEventListener("keydown", this.keyHandler, true);
+    this.timers.forEach(clearInterval);
+    this.stopAudio();
+    this.audio?.close();
+    if (this.video) this.releaseFile();
+    this.root.innerHTML = "";
+    document.body.classList.remove("editing");
+  }
+}

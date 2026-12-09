@@ -1,0 +1,7 @@
+target/
+node_modules/
+dist/
+src-tauri/ffmpeg/*.exe
+src-tauri/.cargo/
+*.key
+.env

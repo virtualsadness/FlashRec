@@ -1,0 +1,602 @@
+mod audio;
+mod config;
+mod discord;
+mod editor;
+mod ffmpeg;
+mod hotkeys;
+mod library;
+mod recorder;
+mod screenshot;
+mod system;
+mod wincapture;
+
+use std::sync::Arc;
+
+use config::Config;
+use hotkeys::{HotkeyEvent, Hotkeys};
+use recorder::Recorder;
+use serde_json::{Map, Value};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+
+pub struct Core {
+    cfg: Arc<Config>,
+    rec: Arc<Recorder>,
+    keys: Hotkeys,
+    job: editor::SharedJob,
+}
+
+fn beep() {
+    std::thread::spawn(|| unsafe {
+        let _ = windows::Win32::System::Diagnostics::Debug::Beep(880, 60);
+        let _ = windows::Win32::System::Diagnostics::Debug::Beep(1320, 80);
+    });
+}
+
+// ------------------------------------------------------------------ actions
+fn save_now(core: &Core) {
+    if core.rec.status().state != "rec" {
+        let _ = core_app(core).emit("toast", "L'enregistrement n'est pas actif.");
+        return;
+    }
+    core.rec.save_clip(core.cfg.get_u64("save_seconds") as f64);
+}
+
+fn core_app(core: &Core) -> &AppHandle {
+    core.rec.app()
+}
+
+fn screenshot_now(core: &Core) {
+    let Some(ff) = core.rec.ffmpeg.clone() else { return };
+    let app = core_app(core).clone();
+    let folder = core.cfg.clips_dir().join("Captures");
+    let hwnd = core.rec.current_hwnd();
+    let monitor = core.cfg.get_u64("monitor");
+    let sound = core.cfg.get_bool("sound_on_save");
+    std::thread::spawn(move || match screenshot::take(&ff, &folder, hwnd, monitor) {
+        Ok(p) => {
+            if sound {
+                beep();
+            }
+            let _ = app.emit("screenshot", p.to_string_lossy().to_string());
+        }
+        Err(e) if !e.is_empty() => {
+            let _ = app.emit("toast", e);
+        }
+        Err(_) => {}
+    });
+}
+
+// ------------------------------------------------------------------ commandes appelées par l'interface
+#[tauri::command]
+fn get_config(core: State<Core>) -> Map<String, Value> {
+    core.cfg.all()
+}
+
+#[tauri::command]
+fn set_config(core: State<Core>, key: String, value: Value) -> bool {
+    let ok = core.cfg.set(&key, value.clone());
+    match key.as_str() {
+        "hotkey" => core.keys.set(0, value.as_str().unwrap_or_default()),
+        "save_seconds" => core.rec.set_audio_seconds(),
+        "record_mic" => core.rec.apply_mic(),
+        "screenshot_hotkey" => core.keys.set(1, value.as_str().unwrap_or_default()),
+        // ces réglages changent la capture : on relance l'enregistrement
+        "fps" | "quality" | "codec" | "monitor" | "capture_mode" | "capture_exe" => {
+            if core.rec.is_running() {
+                core.rec.start();
+            }
+        }
+        _ => {}
+    }
+    ok
+}
+
+#[tauri::command]
+fn rec_status(core: State<Core>) -> recorder::Status {
+    core.rec.status()
+}
+
+#[tauri::command]
+fn toggle_pause(core: State<Core>) {
+    if core.rec.is_running() {
+        core.rec.stop();
+    } else {
+        core.rec.start();
+    }
+}
+
+#[tauri::command]
+fn save_clip(core: State<Core>) {
+    save_now(&core);
+}
+
+#[tauri::command]
+fn take_screenshot(core: State<Core>) {
+    screenshot_now(&core);
+}
+
+#[tauri::command]
+fn hotkeys_suspend(core: State<Core>) {
+    core.keys.suspend();
+}
+
+#[tauri::command]
+fn hotkeys_resume(core: State<Core>) {
+    core.keys.reload();
+}
+
+#[tauri::command]
+fn buffered_seconds(core: State<Core>) -> f64 {
+    core.rec.buffered_seconds()
+}
+
+#[tauri::command]
+fn clips_dir(core: State<Core>) -> String {
+    core.cfg.clips_dir().to_string_lossy().into_owned()
+}
+
+#[tauri::command]
+fn open_captures(core: State<Core>) {
+    let d = core.cfg.clips_dir().join("Captures");
+    let _ = std::fs::create_dir_all(&d);
+    let _ = std::process::Command::new("explorer").arg(d).spawn();
+}
+
+// ------------------------------------------------------------------ captures d'écran
+#[derive(serde::Serialize)]
+struct CaptureInfo {
+    path: String,
+    name: String,
+    mtime: f64,
+    size: u64,
+}
+
+fn captures_path(core: &Core) -> std::path::PathBuf {
+    let d = core.cfg.clips_dir().join("Captures");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// Vérifie que le fichier est bien une capture (dans le dossier Captures).
+fn in_captures(core: &Core, path: &str) -> Result<std::path::PathBuf, String> {
+    let p = std::path::PathBuf::from(path);
+    if p.parent() != Some(captures_path(core).as_path()) {
+        return Err("Ce fichier n'est pas une capture".into());
+    }
+    Ok(p)
+}
+
+#[tauri::command]
+fn captures_dir(core: State<Core>) -> String {
+    captures_path(&core).to_string_lossy().into_owned()
+}
+
+#[tauri::command(async)]
+fn list_captures(core: State<Core>) -> Vec<CaptureInfo> {
+    let mut v: Vec<CaptureInfo> = std::fs::read_dir(captures_path(&core))
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().to_lowercase();
+                    n.ends_with(".png") || n.ends_with(".jpg") || n.ends_with(".jpeg") || n.ends_with(".webp")
+                })
+                .filter_map(|e| {
+                    let m = e.metadata().ok()?;
+                    let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
+                    let p = e.path();
+                    Some(CaptureInfo {
+                        name: p.file_stem()?.to_string_lossy().into_owned(),
+                        path: p.to_string_lossy().into_owned(),
+                        mtime,
+                        size: m.len(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by(|a, b| b.mtime.partial_cmp(&a.mtime).unwrap_or(std::cmp::Ordering::Equal));
+    v
+}
+
+#[tauri::command]
+fn copy_capture(core: State<Core>, path: String) -> Result<bool, String> {
+    let p = in_captures(&core, &path)?;
+    Ok(screenshot::copy_files_to_clipboard(&[p]))
+}
+
+#[tauri::command]
+fn delete_capture(core: State<Core>, path: String) -> Result<(), String> {
+    let p = in_captures(&core, &path)?;
+    if library::recycle(&p) { Ok(()) } else { Err("Impossible de supprimer la capture".into()) }
+}
+
+// ------------------------------------------------------------------ bibliothèque
+#[tauri::command(async)]
+fn list_clips(core: State<Core>, folder: Option<String>) -> Vec<library::ClipInfo> {
+    library::list_clips(&core.cfg.clips_dir(), folder.as_deref())
+}
+
+#[tauri::command(async)]
+fn list_folders(core: State<Core>) -> Vec<library::FolderInfo> {
+    library::list_folders(&core.cfg.clips_dir())
+}
+
+#[tauri::command(async)]
+fn clip_thumb(core: State<Core>, path: String) -> (String, f64) {
+    match core.rec.ffmpeg.as_ref() {
+        Some(ff) => library::ensure_thumb(ff, std::path::Path::new(&path), &core.cfg.clips_dir()),
+        None => (String::new(), 0.0),
+    }
+}
+
+#[tauri::command]
+fn create_folder(core: State<Core>, name: String) -> Result<String, String> {
+    let n = library::clean_name(&name);
+    if n.is_empty() || library::RESERVED.contains(&n.to_lowercase().as_str()) {
+        return Err("Ce nom de dossier n'est pas possible.".into());
+    }
+    std::fs::create_dir_all(core.cfg.clips_dir().join(&n)).map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+#[tauri::command]
+fn rename_folder(core: State<Core>, old: String, new: String) -> Result<String, String> {
+    let n = library::clean_name(&new);
+    if n.is_empty() || library::RESERVED.contains(&n.to_lowercase().as_str()) {
+        return Err("Ce nom de dossier n'est pas possible.".into());
+    }
+    let root = core.cfg.clips_dir();
+    std::fs::rename(root.join(&old), root.join(&n)).map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+#[tauri::command(async)]
+fn delete_folder(core: State<Core>, name: String) -> bool {
+    library::recycle(&core.cfg.clips_dir().join(name))
+}
+
+#[tauri::command(async)]
+fn copy_to_folder(core: State<Core>, path: String, folder: String) -> Result<String, String> {
+    library::copy_into(std::path::Path::new(&path), &core.cfg.clips_dir(), &folder)
+}
+
+#[tauri::command]
+fn rename_clip(core: State<Core>, path: String, name: String) -> Result<String, String> {
+    library::rename_clip(std::path::Path::new(&path), &core.cfg.clips_dir(), &name)
+}
+
+#[tauri::command(async)]
+fn delete_clip(path: String) -> bool {
+    library::recycle(std::path::Path::new(&path))
+}
+
+#[tauri::command]
+fn copy_clip(path: String) -> bool {
+    screenshot::copy_files_to_clipboard(&[std::path::PathBuf::from(path)])
+}
+
+// ------------------------------------------------------------------ réglages
+#[derive(serde::Serialize)]
+struct Sources {
+    screens: Vec<system::Screen>,
+    apps: Vec<(String, String)>, // (exe, nom affiché)
+}
+
+#[tauri::command(async)]
+fn capture_sources() -> Sources {
+    let apps = wincapture::list_apps()
+        .into_iter()
+        .map(|w| (w.exe.clone(), wincapture::friendly_name(&w.exe)))
+        .collect();
+    Sources { screens: system::screens(), apps }
+}
+
+#[tauri::command]
+fn set_autostart(core: State<Core>, on: bool) -> Result<(), String> {
+    system::set_autostart(on)?;
+    core.cfg.set("autostart", on.into());
+    Ok(())
+}
+
+#[tauri::command]
+fn rec_sources(core: State<Core>) -> Vec<String> {
+    core.rec.active_sources()
+}
+
+// ------------------------------------------------------------------ éditeur
+fn ff_of(core: &Core) -> Result<std::path::PathBuf, String> {
+    core.rec.ffmpeg.clone().ok_or_else(|| "FFmpeg introuvable".to_string())
+}
+
+#[derive(serde::Serialize)]
+struct EditorData {
+    info: editor::MediaInfo,
+    audio: Vec<String>,
+}
+
+#[tauri::command(async)]
+fn editor_open(core: State<Core>, path: String) -> Result<EditorData, String> {
+    let ff = ff_of(&core)?;
+    editor::clean_tmp();
+    let p = std::path::Path::new(&path);
+    let info = editor::media_info(&ff, p)?;
+    let audio = editor::extract_tracks(&ff, p, info.tracks.len())?;
+    Ok(EditorData { info, audio })
+}
+
+/// Lecteur : chaque piste son en WAV pour les entendre toutes ensemble.
+#[tauri::command(async)]
+fn watch_audio(core: State<Core>, path: String) -> Result<Vec<String>, String> {
+    let ff = ff_of(&core)?;
+    let dir = recorder::temp_dir().join("watch");
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let p = std::path::Path::new(&path);
+    let info = editor::media_info(&ff, p)?;
+    editor::extract_tracks_in(&ff, p, info.tracks.len(), &dir)
+}
+
+#[tauri::command(async)]
+fn editor_frames(core: State<Core>, path: String, duration: f64) -> Result<Vec<String>, String> {
+    Ok(editor::extract_frames(&ff_of(&core)?, std::path::Path::new(&path), duration, 14))
+}
+
+#[tauri::command(async)]
+fn export_plan(core: State<Core>, path: String, settings: editor::ExportSettings) -> Result<editor::Plan, String> {
+    let info = editor::media_info(&ff_of(&core)?, std::path::Path::new(&path))?;
+    Ok(editor::plan(&settings, &info))
+}
+
+fn start_job(core: &Core) -> Result<Arc<editor::Job>, String> {
+    let mut slot = core.job.lock().unwrap();
+    if slot.is_some() {
+        return Err("Un export est déjà en cours.".into());
+    }
+    let j = Arc::new(editor::Job::default());
+    *slot = Some(j.clone());
+    Ok(j)
+}
+
+#[tauri::command(async)]
+fn export_clip(app: AppHandle, core: State<Core>, path: String, settings: editor::ExportSettings) -> Result<(String, u64), String> {
+    let ff = ff_of(&core)?;
+    let job = start_job(&core)?;
+    let p = std::path::Path::new(&path);
+    let r = editor::media_info(&ff, p).and_then(|info| {
+        editor::export(&app, &job, &ff, p, &info, &settings, &core.cfg.clips_dir().join("Exports"))
+    });
+    *core.job.lock().unwrap() = None;
+    let out = r?;
+    let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    screenshot::copy_files_to_clipboard(&[std::path::PathBuf::from(&out)]);
+    Ok((out, size))
+}
+
+#[tauri::command(async)]
+fn save_edit(app: AppHandle, core: State<Core>, path: String, t_in: f64, t_out: f64, tracks: Vec<editor::SaveTrack>, replace: bool) -> Result<String, String> {
+    let ff = ff_of(&core)?;
+    let job = start_job(&core)?;
+    let p = std::path::Path::new(&path);
+    let r = editor::media_info(&ff, p).and_then(|info| {
+        editor::save_edit(&app, &job, &ff, p, &info, t_in, t_out, &tracks, replace, &core.cfg.get_str("quality"), &core.cfg.clips_dir())
+    });
+    *core.job.lock().unwrap() = None;
+    r
+}
+
+#[tauri::command]
+fn cancel_job(core: State<Core>) {
+    if let Some(j) = core.job.lock().unwrap().as_ref() {
+        j.cancel();
+    }
+}
+
+/// Mode auto-test (versions de développement uniquement) : rien sans FLASHREC_SELFTEST.
+#[tauri::command]
+fn selftest_mode() -> String {
+    if cfg!(debug_assertions) { std::env::var("FLASHREC_SELFTEST").unwrap_or_default() } else { String::new() }
+}
+
+#[tauri::command]
+fn selftest_mode_arg() -> String {
+    if cfg!(debug_assertions) { std::env::var("FLASHREC_SELFTEST_ARG").unwrap_or_default() } else { String::new() }
+}
+
+#[tauri::command]
+fn selftest_log(msg: String) {
+    if cfg!(debug_assertions) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(config::local_dir().join("selftest.log")) {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
+}
+
+// ------------------------------------------------------------------ compte Discord
+#[tauri::command]
+fn discord_account() -> Option<discord::Account> {
+    discord::current()
+}
+
+#[tauri::command(async)]
+fn discord_login(app: AppHandle, core: State<Core>) -> Result<discord::Account, String> {
+    let custom = core.cfg.get_str("discord_client_id");
+    let id = if custom.is_empty() { discord::CLIENT_ID.to_string() } else { custom };
+    let acc = discord::login(&id, |url| {
+        use tauri_plugin_opener::OpenerExt;
+        let _ = app.opener().open_url(url, None::<&str>);
+    })?;
+    show_main(&app);
+    Ok(acc)
+}
+
+#[tauri::command]
+fn discord_logout() {
+    discord::logout();
+}
+
+#[tauri::command]
+fn app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+// ------------------------------------------------------------------ fonds d'écran importés
+const BG_EXT: [&str; 11] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "mp4", "webm", "mov", "m4v"];
+
+fn backgrounds_dir() -> std::path::PathBuf {
+    let d = config::appdata_dir().join("backgrounds");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// Copie l'image ou la vidéo dans %APPDATA%\FlashRec\backgrounds (elle reste même si l'originale bouge).
+#[tauri::command]
+fn import_background(path: String) -> Result<String, String> {
+    let src = std::path::Path::new(&path);
+    let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !BG_EXT.contains(&ext.as_str()) {
+        return Err("Choisis une image (PNG, JPG, WEBP, GIF…) ou une vidéo (MP4, WEBM).".into());
+    }
+    let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "fond".into());
+    let dst = backgrounds_dir().join(format!("{}_{stem}.{ext}", chrono::Local::now().timestamp_millis()));
+    std::fs::copy(src, &dst).map_err(|e| e.to_string())?;
+    Ok(dst.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn list_backgrounds() -> Vec<String> {
+    let mut v: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(backgrounds_dir())
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().to_lowercase();
+                    BG_EXT.iter().any(|x| n.ends_with(&format!(".{x}")))
+                })
+                .map(|e| (e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), e.path().to_string_lossy().to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter().map(|x| x.1).collect()
+}
+
+#[tauri::command]
+fn delete_background(path: String) -> Result<(), String> {
+    let p = std::path::Path::new(&path);
+    if p.parent() != Some(backgrounds_dir().as_path()) {
+        return Err("Ce fichier n'est pas un fond importé".into());
+    }
+    std::fs::remove_file(p).map_err(|e| e.to_string())
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let mut builder = tauri::Builder::default();
+    // une seule copie de FlashRec : relancer l'appli ré-affiche la fenêtre existante
+    // (sauf copie de test, en développement uniquement)
+    if !(cfg!(debug_assertions) && std::env::var("FLASHREC_TEST_DIR").is_ok()) {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)));
+    }
+    builder
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let cfg = Arc::new(Config::load());
+            let rec = Recorder::new(app.handle().clone(), cfg.clone());
+            let handle = app.handle().clone();
+            let sound = cfg.clone();
+            let keys = Hotkeys::start(
+                vec![cfg.get_str("hotkey"), cfg.get_str("screenshot_hotkey")],
+                Arc::new(move |ev| match ev {
+                    HotkeyEvent::Pressed(i) => {
+                        let core = handle.state::<Core>();
+                        if i == 0 {
+                            if sound.get_bool("sound_on_save") {
+                                beep();
+                            }
+                            save_now(&core);
+                        } else {
+                            screenshot_now(&core);
+                        }
+                    }
+                    HotkeyEvent::Failed(_, msg) => {
+                        let _ = handle.emit("toast", msg);
+                    }
+                }),
+            );
+            app.manage(Core { cfg, rec: rec.clone(), keys, job: Default::default() });
+            rec.start();
+            // lancé avec Windows : discret, seulement l'icône près de l'horloge
+            if cfg!(debug_assertions) && std::env::var("FLASHREC_SELFTEST").is_ok() {
+                // auto-test : fenêtre hors de l'écran, sans prendre le clavier ni apparaître dans la barre des tâches
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.set_focusable(false);
+                    let _ = w.set_skip_taskbar(true);
+                    let _ = w.set_position(tauri::PhysicalPosition::new(-4000, 100));
+                    let _ = w.show();
+                }
+            } else if !std::env::args().any(|a| a == "--background") {
+                show_main(app.handle());
+            }
+
+            // icône à côté de l'horloge : FlashRec continue d'enregistrer quand la fenêtre est fermée
+            let open = MenuItem::with_id(app, "open", "Ouvrir FlashRec", true, None::<&str>)?;
+            let save = MenuItem::with_id(app, "save", "Sauvegarder un clip", true, None::<&str>)?;
+            let shot = MenuItem::with_id(app, "shot", "Capture d'écran", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quitter", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &save, &shot, &quit])?;
+            TrayIconBuilder::with_id("main")
+                .icon(app.default_window_icon().unwrap().clone())
+                .tooltip("FlashRec")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, e| match e.id().as_ref() {
+                    "open" => show_main(app),
+                    "save" => save_now(&app.state::<Core>()),
+                    "shot" => screenshot_now(&app.state::<Core>()),
+                    "quit" => {
+                        app.state::<Core>().rec.stop();
+                        app.exit(0)
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, e| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                        show_main(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // × : on cache la fenêtre, l'enregistrement continue
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config, set_config, rec_status, toggle_pause, save_clip, take_screenshot, hotkeys_suspend,
+            hotkeys_resume, buffered_seconds, clips_dir, open_captures, list_clips, list_folders, clip_thumb,
+            create_folder, rename_folder, delete_folder, copy_to_folder, rename_clip, delete_clip, copy_clip,
+            capture_sources, set_autostart, rec_sources, editor_open, editor_frames, export_plan, export_clip, save_edit,
+            cancel_job, selftest_mode, selftest_log, discord_account, discord_login, discord_logout, app_version, import_background, list_backgrounds, delete_background, selftest_mode_arg, captures_dir, list_captures, copy_capture, delete_capture, watch_audio
+        ])
+        .run(tauri::generate_context!())
+        .expect("impossible de lancer FlashRec");
+}

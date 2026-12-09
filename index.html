@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <title>FlashRec</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+  <body>
+    <div id="bg"><video id="bg-video" muted loop playsinline></video></div>
+    <div id="bg-dim"></div>
+    <canvas id="fx"></canvas>
+    <div id="app">
+      <aside id="sidebar" data-tauri-drag-region>
+        <div class="sb-top" data-tauri-drag-region>
+          <div class="brand" data-tauri-drag-region><span class="bolt"></span><b>FLASHREC</b></div>
+          <button class="sb-home" id="sb-home"></button>
+        </div>
+        <nav id="nav"></nav>
+        <div class="grow" data-tauri-drag-region></div>
+        <div id="account"></div>
+        <div class="sb-foot">
+          <span id="disk"></span>
+          <button class="sb-collapse" id="sb-collapse"></button>
+        </div>
+      </aside>
+      <main id="main">
+        <div id="titlebar" data-tauri-drag-region>
+          <div class="tabs-bar" id="tabs" data-tauri-drag-region></div>
+          <div class="quick" id="quick"></div>
+          <span class="tsep"></span>
+          <button class="winbtn" id="btn-min" title="Réduire"></button>
+          <button class="winbtn close" id="btn-close" title="Fermer (FlashRec continue d'enregistrer)"></button>
+        </div>
+        <section id="pages"></section>
+        <div id="dock">
+          <button id="recmenu" class="recmenu"></button>
+          <button id="btn-pause" class="iconbtn" title="Mettre l'enregistrement en pause"></button>
+        </div>
+      </main>
+    </div>
+    <div id="toast"></div>
+  </body>
+</html>

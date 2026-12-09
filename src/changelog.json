@@ -1,0 +1,16 @@
+[
+  {
+    "version": "2.0.0",
+    "date": "2026-12-09",
+    "title": "Le nouveau FlashRec",
+    "items": [
+      "Application entièrement refaite : plus rapide et plus légère en mémoire",
+      "Une piste son par application (jeu, Discord, micro) dans chaque clip",
+      "Éditeur : couper, régler le son de chaque piste, plein écran",
+      "Envoi sur Discord en un clic, à la bonne taille pour ta limite",
+      "Dossiers de clips : glisse un clip sur un dossier pour l'y ranger",
+      "Personnalisation : fonds d'écran (images et vidéos), mode clair ou sombre",
+      "Connexion avec Discord et mises à jour automatiques"
+    ]
+  }
+]

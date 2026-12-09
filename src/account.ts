@@ -1,0 +1,195 @@
+// Compte Discord (simple identification) et mises à jour automatiques.
+import { invoke } from "@tauri-apps/api/core";
+import { check, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { icon } from "./icons";
+import { menu } from "./library";
+import CHANGELOG from "./changelog.json";
+
+type Account = { id: string; username: string; name: string; avatar: string };
+let toast: (t: string, ms?: number) => void;
+const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+
+// ------------------------------------------------------------------ compte
+function avatarHtml(a: Account, size: number) {
+  if (a.avatar) return `<img class="avatar" src="${esc(a.avatar)}" width="${size}" height="${size}" alt="">`;
+  return `<span class="avatar ph" style="width:${size}px;height:${size}px">${esc(a.name.slice(0, 1).toUpperCase())}</span>`;
+}
+
+async function renderAccount() {
+  const box = document.querySelector<HTMLElement>("#account")!;
+  const a = await invoke<Account | null>("discord_account");
+  const set = document.querySelector<HTMLElement>("#set-account");
+  if (a) {
+    box.innerHTML = `<button class="acct" title="Connecté avec Discord">${avatarHtml(a, 30)}<span><b>${esc(a.name)}</b><small>@${esc(a.username)}</small></span></button>`;
+    (box.querySelector(".acct") as HTMLElement).onclick = (e) => {
+      const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+      menu(r.left, r.top - 50, [["close", "Se déconnecter", () => logout(), true]]);
+    };
+    if (set) {
+      set.innerHTML = `<div class="row">${avatarHtml(a, 40)}<div style="flex:1"><b>${esc(a.name)}</b><div class="small">@${esc(a.username)} · connecté avec Discord</div></div>
+        <button class="btn" id="btn-logout" style="margin:0">Se déconnecter</button></div>`;
+      (set.querySelector("#btn-logout") as HTMLElement).onclick = logout;
+    }
+  } else {
+    box.innerHTML = `<button class="sb-login" title="Identifie-toi avec ton compte Discord">${icon("discord", 18)}<span>Se connecter</span></button>`;
+    (box.querySelector("button") as HTMLElement).onclick = login;
+    if (set) {
+      set.innerHTML = `<div class="row"><div style="flex:1" class="small">Connecte ton compte Discord pour afficher ton pseudo et ton avatar dans FlashRec.
+        FlashRec ne voit ni ton mot de passe ni tes messages : uniquement ton profil public.</div>
+        <button class="discord" id="btn-login" style="width:auto;padding:0 18px;height:40px">${icon("discord", 18)}<span>Se connecter avec Discord</span></button></div>`;
+      (set.querySelector("#btn-login") as HTMLElement).onclick = login;
+    }
+  }
+}
+
+let logging = false;
+async function login() {
+  if (logging) return;
+  logging = true;
+  toast("Termine la connexion dans ton navigateur…", 8000);
+  try {
+    const a = await invoke<Account>("discord_login");
+    toast(`Connecté : bienvenue ${a.name} !`);
+  } catch (e) {
+    toast(String(e), 6000);
+  }
+  logging = false;
+  renderAccount();
+}
+
+async function logout() {
+  await invoke("discord_logout");
+  toast("Déconnecté");
+  renderAccount();
+}
+
+// ------------------------------------------------------------------ mises à jour
+let pending: Update | null = null;
+let checking = false;
+
+async function checkUpdate(manual: boolean) {
+  if (checking) return;
+  checking = true;
+  const lbl = document.querySelector<HTMLElement>("#upd-state");
+  const btn = document.querySelector<HTMLButtonElement>("#btn-upd");
+  if (manual) { if (lbl) lbl.textContent = "Recherche en cours…"; btn?.setAttribute("disabled", ""); }
+  try {
+    pending = await check();
+    if (!pending) {
+      if (lbl) lbl.innerHTML = `${icon("check", 15)}Tu as la dernière version`;
+      if (manual) toast("FlashRec est à jour");
+    } else {
+      if (lbl) lbl.innerHTML = `<i class="dot paused"></i>Version ${esc(pending.version)} disponible`;
+      showBanner(pending);
+    }
+  } catch {
+    if (lbl && manual) lbl.textContent = "Impossible de vérifier pour l'instant (pas de connexion ou serveur indisponible).";
+  }
+  const last = document.querySelector("#upd-last");
+  if (last) last.textContent = `Dernière vérification : ${new Date().toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}`;
+  btn?.removeAttribute("disabled");
+  checking = false;
+  renderPending();
+}
+
+/** Télécharge, installe et relance. `btn` affiche la progression. */
+async function install(u: Update, btn: HTMLElement) {
+  btn.setAttribute("disabled", "");
+  let total = 0, got = 0;
+  try {
+    await u.downloadAndInstall((ev) => {
+      if (ev.event === "Started") total = ev.data.contentLength ?? 0;
+      if (ev.event === "Progress") {
+        got += ev.data.chunkLength;
+        btn.textContent = total ? `${Math.round((got / total) * 100)} %` : "Téléchargement…";
+      }
+      if (ev.event === "Finished") btn.textContent = "Installation…";
+    });
+    await relaunch();
+  } catch (e) {
+    toast(`Mise à jour impossible : ${e}`, 6000);
+    btn.removeAttribute("disabled");
+    btn.textContent = "Réessayer";
+  }
+}
+
+function showBanner(u: Update) {
+  document.querySelector(".update")?.remove();
+  const b = document.createElement("div");
+  b.className = "update";
+  b.innerHTML = `${icon("export", 18)}<div><b>FlashRec ${esc(u.version)} est disponible</b>
+    <div class="small">${esc(notes(u.body)[0] ?? "Améliorations et corrections")}</div></div>
+    <button class="btn primary" style="margin:0">Installer</button><button class="iconbtn" title="Plus tard">${icon("close", 16)}</button>`;
+  const [inst, later] = b.querySelectorAll("button");
+  later.addEventListener("click", () => b.remove());
+  inst.addEventListener("click", () => install(u, inst));
+  document.body.append(b);
+}
+
+/** Notes de version (texte de la release GitHub) -> lignes sans puces ni titres. */
+function notes(body?: string): string[] {
+  return (body ?? "").split("\n").map((l) => l.replace(/^\s*([-*•]|#+)\s*/, "").trim()).filter(Boolean);
+}
+
+/** Carte « nouvelle version » sur la page Autres paramètres. */
+function renderPending() {
+  const box = document.querySelector<HTMLElement>("#upd-new");
+  if (!box) return;
+  if (!pending) { box.innerHTML = ""; return; }
+  const n = notes(pending.body);
+  box.innerHTML = `<div class="ab-new">
+    <div class="ab-new-head"><div><small>Nouvelle version</small><b>FlashRec ${esc(pending.version)}</b></div>
+      <button class="btn primary" id="btn-install" style="margin:0">${icon("export", 16)}<span>Installer et relancer</span></button></div>
+    ${n.length ? `<ul>${n.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>` : `<div class="small">Améliorations et corrections</div>`}
+  </div>`;
+  const b = box.querySelector<HTMLElement>("#btn-install")!;
+  b.onclick = () => install(pending!, b);
+}
+
+// ------------------------------------------------------------------ pages
+export function settingsCardsHtml() {
+  return `
+      <div class="card">
+        <h2>Compte</h2><div class="sep"></div>
+        <div id="set-account"></div>
+      </div>`;
+}
+
+export function aboutPageHtml() {
+  const fmt = (d: string) => new Date(d + "T12:00:00").toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" });
+  return `
+    <div class="page" id="page-about">
+      <div class="kicker">Autres paramètres</div>
+      <h1>À propos de FlashRec</h1>
+      <div class="sub">Version, mises à jour et nouveautés</div>
+      <div class="ab-hero">
+        <div class="ab-logo">${icon("bolt", 34)}</div>
+        <div class="ab-id"><b>FlashRec</b><span>Version <span id="app-ver"></span></span><small id="upd-state"></small></div>
+        <span class="grow"></span>
+        <div class="ab-act"><button class="btn primary" id="btn-upd" style="margin:0">${icon("reset", 16)}<span>Rechercher une mise à jour</span></button>
+          <small id="upd-last"></small></div>
+      </div>
+      <div id="upd-new"></div>
+      <div class="kicker" style="margin-top:26px">Nouveautés</div>
+      <div class="ab-log">
+        ${CHANGELOG.map((r, i) => `
+          <div class="ab-rel${i === 0 ? " cur" : ""}">
+            <div class="ab-rel-head"><b>${esc(r.version)}</b>${i === 0 ? `<span class="ab-tag">Version actuelle</span>` : ""}<span class="ab-date">${esc(fmt(r.date))}</span></div>
+            ${r.title ? `<div class="ab-rel-title">${esc(r.title)}</div>` : ""}
+            <ul>${r.items.map((it) => `<li>${esc(it)}</li>`).join("")}</ul>
+          </div>`).join("")}
+      </div>
+    </div>`;
+}
+
+export async function initAccount(t: (t: string, ms?: number) => void) {
+  toast = t;
+  renderAccount();
+  const v = document.querySelector("#app-ver");
+  if (v) v.textContent = await invoke<string>("app_version");
+  const b = document.querySelector<HTMLElement>("#btn-upd");
+  if (b) b.onclick = () => checkUpdate(true);
+  setTimeout(() => checkUpdate(false), 4000);
+  setInterval(() => checkUpdate(false), 6 * 3600_000);
+}

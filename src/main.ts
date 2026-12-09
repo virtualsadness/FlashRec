@@ -1,0 +1,648 @@
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen } from "@tauri-apps/api/event";
+import { icon } from "./icons";
+import { Particles } from "./particles";
+import THEMES from "./themes.json";
+import { open as pickDir } from "@tauri-apps/plugin-dialog";
+import { menu } from "./library";
+import { clipsPageHtml, initLibrary, refreshAll, refreshExports } from "./library";
+import { initEditor, openEditor, closeEditor, editorOpen } from "./editor";
+import { initAccount, settingsCardsHtml, aboutPageHtml } from "./account";
+import { capturesPageHtml, initCaptures, refreshCaptures } from "./captures";
+import { watchPageHtml, initViewer, openViewer, stopViewer } from "./viewer";
+import { persoPageHtml, initPerso, isVideo, bgUrl, bgName } from "./personalize";
+
+type Cfg = Record<string, any>;
+type Theme = Record<string, string>;
+const win = getCurrentWindow();
+const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector(s) as T;
+let cfg: Cfg = {};
+const DURATIONS = [30, 60, 120, 180, 300];
+const durShort = (s: number) => (s < 60 ? `${s} s` : `${s / 60} min`);
+const durLong = (s: number) => (s < 60 ? `${s} secondes` : s === 60 ? "1 minute" : `${s / 60} minutes`);
+
+async function setCfg(key: string, value: unknown) {
+  cfg[key] = value;
+  await invoke("set_config", { key, value });
+}
+
+// ------------------------------------------------------------------ thème
+const fx = new Particles($<HTMLCanvasElement>("#fx"));
+
+const LIGHT = {
+  BG: "#eceef3", SIDEBAR: "rgba(255, 255, 255, 0.82)", SURFACE: "#ffffff", SURFACE2: "#f3f4f8", SURFACE3: "#e6e8ee",
+  BORDER: "#dde0e7", BORDER2: "#c9cdd7", TEXT: "#15161c", MUTED: "#646a78", CARD: "rgba(255, 255, 255, 0.86)", OFF: "#cdd1da",
+};
+
+function applyTheme(name: string) {
+  const t = { ...((THEMES as Record<string, Theme>)[name] ?? (THEMES as Record<string, Theme>).rouge) };
+  const light = cfg.mode === "light";
+  if (light) {
+    Object.assign(t, LIGHT);
+    if (name === "glace") Object.assign(t, { ACCENT: "#3d4656", ACCENT2: "#5c6678" });
+    t.ACCENT_DIM = `color-mix(in srgb, ${t.ACCENT} 18%, white)`;
+  }
+  document.body.classList.toggle("light", light);
+  const r = document.documentElement.style;
+  const map: Record<string, string> = {
+    "--bg": t.BG, "--sidebar": t.SIDEBAR, "--surface": t.SURFACE, "--surface2": t.SURFACE2, "--surface3": t.SURFACE3,
+    "--border": t.BORDER, "--border2": t.BORDER2, "--text": t.TEXT, "--muted": t.MUTED, "--accent": t.ACCENT,
+    "--accent2": t.ACCENT2, "--accent-dim": t.ACCENT_DIM, "--card": t.CARD, "--off": t.OFF,
+  };
+  for (const [k, v] of Object.entries(map)) r.setProperty(k, v);
+  fx.setTheme(t.FX, t.BG, t.ACCENT, t.ACCENT2);
+  applyBackground();   // le voile dépend du mode
+  updateModeBtn();
+  document.querySelectorAll<HTMLElement>(".seg button[data-mode]").forEach((x) => x.classList.toggle("on", x.dataset.mode === (cfg.mode ?? "dark")));
+}
+
+// ------------------------------------------------------------------ fond d'écran (image ou vidéo)
+function applyBackground() {
+  const v = (cfg.bg_image as string) || "";
+  const on = !!v;
+  document.body.classList.toggle("has-bg", on);
+  const bg = $("#bg"), vid = $<HTMLVideoElement>("#bg-video");
+  const video = on && isVideo(v);
+  const url = on ? bgUrl(v) : "";
+  bg.style.backgroundImage = on && !video ? `url("${url}")` : "";
+  if (video) {
+    if (vid.dataset.src !== url) { vid.dataset.src = url; vid.src = url; }
+    vid.style.display = "block";
+    if (document.hasFocus()) vid.play().catch(() => {});
+  } else {
+    vid.pause(); vid.removeAttribute("src"); vid.dataset.src = ""; vid.load(); vid.style.display = "none";
+  }
+  const blur = Number(cfg.bg_blur ?? 4);
+  bg.style.filter = blur ? `blur(${blur}px)` : "";
+  bg.style.inset = `${-blur * 2}px`;
+  const d = Number(cfg.bg_dim ?? 55) / 100;
+  // en clair, le voile blanc part de 35 % : un fond sombre resterait sinon gris et peu lisible
+  $("#bg-dim").style.opacity = String(cfg.mode === "light" ? 0.35 + d * 0.65 : d);
+  fx.transparent = on;
+  fx.draw();
+  const name = document.querySelector("#bg-name");
+  if (name) name.textContent = bgName(v);
+}
+
+// ------------------------------------------------------------------ barre du haut : accès rapides
+function updateModeBtn() {
+  const b = document.querySelector<HTMLElement>("#q-mode");
+  if (!b) return;
+  const light = cfg.mode === "light";
+  b.innerHTML = icon(light ? "sun" : "moon", 18);
+  b.dataset.tip = light ? "Thème : clair" : "Thème : sombre";
+}
+
+function setMode(m: string) {
+  const f = (window as any).__flashrecSetMode;
+  if (f) return f(m);
+  setCfg("mode", m).then(() => applyTheme(cfg.theme));
+}
+
+function buildQuick() {
+  const q = $("#quick");
+  const items: [string, string, string, (b: HTMLElement) => void][] = [
+    ["q-perso", "shirt", "Personnalisation", () => go("perso")],
+    ["q-mode", "moon", "Thème", () => setMode(cfg.mode === "light" ? "dark" : "light")],
+    ["q-color", "palette", "Couleurs", (b) => {
+      const r = b.getBoundingClientRect();
+      menu(r.left - 150, r.bottom + 6, Object.entries(THEMES as Record<string, Theme>).map(([k, t]) =>
+        [k === cfg.theme ? "check" : "palette", t.name, () => {
+          applyTheme(k); setCfg("theme", k);
+          const s = document.querySelector<HTMLSelectElement>("#theme"); if (s) s.value = k;
+          document.querySelectorAll<HTMLElement>(".swatch").forEach((x) => x.classList.toggle("on", x.title === t.name));
+        }] as [string, string, () => void]));
+    }],
+    ["q-set", "settings", "Réglages", () => go("settings")],
+  ];
+  for (const [id, ic, tip, fn] of items) {
+    const b = document.createElement("button");
+    b.className = "qbtn";
+    b.id = id;
+    b.dataset.tip = tip;
+    b.innerHTML = icon(ic, 18);
+    b.onclick = () => fn(b);
+    q.append(b);
+  }
+  updateModeBtn();
+}
+
+// ------------------------------------------------------------------ petits messages
+let toastTimer = 0;
+export function toast(text: string, ms = 3500) {
+  const el = $("#toast");
+  el.textContent = text;
+  el.classList.add("on");
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => el.classList.remove("on"), ms);
+}
+
+// ------------------------------------------------------------------ navigation
+const PAGES = [
+  { id: "clips", label: "Mes clips", icon: "clips", group: "Bibliothèque" },
+  { id: "exports", label: "Exports", icon: "export", group: "Bibliothèque" },
+  { id: "captures", label: "Captures d'écran", icon: "camera", group: "Bibliothèque" },
+  { id: "perso", label: "Personnaliser", icon: "shirt", group: "Application" },
+  { id: "about", label: "Autres paramètres", icon: "settings", group: "Application" },
+];
+
+function buildNav() {
+  const nav = $("#nav");
+  let group = "";
+  for (const p of PAGES) {
+    if (p.group !== group) {
+      group = p.group;
+      const l = document.createElement("div");
+      l.className = "sb-label";
+      l.textContent = group;
+      nav.append(l);
+    }
+    const b = document.createElement("button");
+    b.className = "nav";
+    b.dataset.page = p.id;
+    b.dataset.tip = p.label;
+    b.innerHTML = `${icon(p.icon, 19)}<span>${p.label}</span>`;
+    b.onclick = () => {
+      go(p.id);
+    };
+    nav.append(b);
+  }
+  // haut du menu : accueil, état de l'enregistrement, dossier des clips
+  $("#sb-home").innerHTML = `${icon("home", 15)}<span>Accueil</span>`;
+  $("#sb-home").onclick = () => go("clips");
+  $(".bolt").innerHTML = icon("bolt", 20);
+  // menu replié (icônes seules)
+  const col = $("#sb-collapse");
+  const applyCollapse = () => {
+    document.body.classList.toggle("sb-mini", !!cfg.sidebar_mini);
+    col.innerHTML = icon("panel", 17);
+    col.title = cfg.sidebar_mini ? "Déplier le menu" : "Replier le menu";
+  };
+  col.onclick = () => { setCfg("sidebar_mini", !cfg.sidebar_mini); applyCollapse(); };
+  applyCollapse();
+}
+
+
+let perso: { refresh: () => void } | null = null;
+
+// ------------------------------------------------------------------ onglets (comme un navigateur)
+const TAB_INFO: Record<string, [string, string]> = {
+  clips: ["Mes clips", "clips"], exports: ["Exports", "export"], captures: ["Captures d'écran", "camera"],
+  perso: ["Personnaliser", "shirt"], about: ["Autres paramètres", "settings"], settings: ["Réglages", "settings"],
+  editor: ["Montage", "film"], watch: ["Lecture", "play"],
+};
+let tabs: string[] = [];
+let current = "";
+let justOpened = "";
+
+function renderTabs() {
+  const box = $("#tabs");
+  box.replaceChildren(...tabs.map((id) => {
+    const [label, ic] = TAB_INFO[id] ?? [id, "clips"];
+    const t = document.createElement("div");
+    t.className = "tab-btn" + (id === current ? " on" : "") + (id === justOpened ? " enter" : "");
+    t.dataset.tab = id;
+    t.title = label;
+    t.innerHTML = `${icon(ic, 14)}<span></span><button class="tab-x" title="Fermer l'onglet">${icon("close", 11)}</button>`;
+    (t.querySelector("span") as HTMLElement).textContent = label;
+    t.onmousedown = (e) => { if (e.button === 1) { e.preventDefault(); closeTab(id); } };   // clic molette = fermer
+    t.onclick = (e) => { if (!(e.target as HTMLElement).closest(".tab-x")) go(id); };
+    (t.querySelector(".tab-x") as HTMLElement).onclick = () => closeTab(id);
+    return t;
+  }));
+  justOpened = "";
+}
+
+async function closeTab(id: string) {
+  if (id === "editor" && editorOpen() && !(await closeEditor())) return;
+  if (id === "watch") stopViewer();   // fermer l'onglet Lecture coupe la vidéo et le son
+  // petite animation de fermeture avant de retirer l'onglet
+  const el = document.querySelector<HTMLElement>(`.tab-btn[data-tab="${id}"]`);
+  if (el) { el.style.width = `${el.offsetWidth}px`; el.classList.add("leaving"); await new Promise((r) => setTimeout(r, 190)); }
+  const i = tabs.indexOf(id);
+  tabs = tabs.filter((t) => t !== id);
+  if (id === current || !tabs.length) {
+    const next = tabs[Math.min(i, tabs.length - 1)] ?? "clips";
+    current = "";
+    await go(next);
+  } else renderTabs();
+}
+
+async function go(id: string) {
+  if (id === "perso") perso?.refresh();
+  if (id === "exports") refreshExports();
+  if (id === "captures") refreshCaptures();
+  if (id !== "editor" && editorOpen() && !(await closeEditor())) return;
+  if (id !== "watch" && current === "watch") stopViewer();
+  if (!editorOpen()) tabs = tabs.filter((t) => t !== "editor" || id === "editor");
+  if (!tabs.includes(id)) {
+    // nouvel onglet juste après l'onglet actif
+    const at = tabs.indexOf(current);
+    tabs.splice(at < 0 ? tabs.length : at + 1, 0, id);
+    justOpened = id;
+  }
+  const changed = current !== id;
+  current = id;
+  renderTabs();
+  document.querySelectorAll<HTMLElement>(".nav").forEach((b) => b.classList.toggle("on", b.dataset.page === id));
+  document.querySelectorAll<HTMLElement>(".page").forEach((p) => {
+    const on = p.id === "page-" + id;
+    p.classList.toggle("on", on);
+    if (on && changed) { p.classList.remove("page-in"); void p.offsetWidth; p.classList.add("page-in"); }   // rejoue l'entrée
+  });
+}
+
+// ------------------------------------------------------------------ effet de clic (onde)
+const RIPPLE = ".tab-btn, #sidebar .nav, .btn, .seg button, .sb-home, .sb-banner, .chip, .preset, .discord, .opt";
+document.addEventListener("pointerdown", (e) => {
+  const host = (e.target as HTMLElement).closest<HTMLElement>(RIPPLE);
+  if (!host || (e.target as HTMLElement).closest(".tab-x") || host.hasAttribute("disabled")) return;
+  const r = host.getBoundingClientRect();
+  const size = Math.max(r.width, r.height) * 2.2;
+  const w = document.createElement("span");
+  w.className = "ripple";
+  w.style.width = w.style.height = `${size}px`;
+  w.style.left = `${e.clientX - r.left - size / 2}px`;
+  w.style.top = `${e.clientY - r.top - size / 2}px`;
+  host.classList.add("rip-host");
+  host.append(w);
+  setTimeout(() => w.remove(), 650);
+});
+
+// ------------------------------------------------------------------ pages
+function buildPages() {
+  $("#pages").innerHTML = clipsPageHtml() + watchPageHtml() + capturesPageHtml() + persoPageHtml() + aboutPageHtml() + `<div class="page" id="page-editor"></div>
+    <div class="page" id="page-settings">
+      <h1>Réglages</h1>
+      <div class="sub">Tout est appliqué immédiatement</div>
+      ${settingsCardsHtml()}
+      <div class="card">
+        <h2>Enregistrement</h2><div class="sep"></div>
+        <div class="row"><label>Qualité d'image</label><select id="quality">
+          <option value="balanced">Équilibrée (fichiers légers)</option><option value="high">Haute</option>
+          <option value="ultra">Ultra (fichiers lourds)</option></select></div>
+        <div class="row"><label>Fluidité</label><select id="fps">
+          <option value="30">30 images/s</option><option value="60">60 images/s</option>
+          <option value="120">120 images/s</option><option value="144">144 images/s</option></select></div>
+        <div class="row"><label>Ce qui est filmé</label><select id="source"
+          title="Tout un écran, ou une seule application (le reste de l'écran n'est pas filmé). Si l'appli est fermée, FlashRec filme l'écran en attendant et bascule dès qu'elle s'ouvre."></select></div>
+        <div class="row"><label>Format vidéo</label><select id="codec">
+          <option value="h264">H.264 (se lit partout, conseillé)</option>
+          <option value="hevc">HEVC (plus léger, pas lisible partout)</option></select></div>
+        <div class="row"><label>Micro</label><label class="switch"><input type="checkbox" data-cfg="record_mic"><span class="track"></span>
+          <span>Enregistrer mon micro (piste séparée, supprimable au montage)</span></label></div>
+      </div>
+      <div class="card">
+        <h2>Raccourcis</h2><div class="sep"></div>
+        <div class="row"><label>Sauvegarder un clip</label><button class="keycap" data-key="hotkey"></button>
+          <span class="small">Clique, puis appuie sur la touche voulue</span></div>
+        <div class="row"><label>Capture d'écran</label><button class="keycap" data-key="screenshot_hotkey"></button>
+          <span class="small">Image de ce qui est filmé, copiée tout de suite (Ctrl+V dans Discord)</span></div>
+      </div>
+      <div class="card">
+        <h2>Envoi</h2><div class="sep"></div>
+        <div class="row"><label>Limite Discord</label>
+          <div class="stepper"><button id="lim-m">−</button><input id="limit" type="number" min="1" max="10000"><span>Mo</span><button id="lim-p">+</button></div>
+          <div class="presets" id="lim-presets">
+            <button class="preset" data-mb="10">10 Mo · sans Nitro</button><button class="preset" data-mb="50">50 Mo · Nitro Basic</button>
+            <button class="preset" data-mb="500">500 Mo · Nitro</button></div></div>
+        <div class="row"><label>Dossier des clips</label><input type="text" id="clipsdir" readonly>
+          <button class="btn" id="btn-browse" style="margin:0">Changer…</button></div>
+      </div>
+      <div class="card">
+        <h2>Apparence</h2><div class="sep"></div>
+        <div class="row"><label>Couleurs</label><select id="theme"></select></div>
+        <div class="row"><label>Mode</label><div class="seg" id="set-mode"><button data-mode="dark">${icon("moon", 15)}Sombre</button><button data-mode="light">${icon("sun", 15)}Clair</button></div></div>
+        <div class="row"><label>Fond d'écran</label><span id="bg-name" style="flex:0 1 auto"></span>
+          <button class="btn" id="go-perso" style="margin:0">${icon("shirt", 16)}<span>Changer de fond…</span></button></div>
+        <div class="row"><label>Effet</label>
+          <label class="switch"><input type="checkbox" id="particles"><span class="track"></span>
+          <span>Particules animées quand aucun fond d'écran n'est choisi</span></label></div>
+      </div>
+      <div class="card">
+        <h2>Comportement</h2><div class="sep"></div>
+        <div class="col">
+          <label class="switch"><input type="checkbox" id="autostart"><span class="track"></span>
+            <span>Lancer FlashRec au démarrage de Windows (discret, dans la zone de notification)</span></label>
+          <label class="switch"><input type="checkbox" data-cfg="open_editor_after_save"><span class="track"></span>
+            <span>Ouvrir l'éditeur après chaque sauvegarde</span></label>
+          <label class="switch"><input type="checkbox" data-cfg="sound_on_save"><span class="track"></span>
+            <span>Bip de confirmation à la sauvegarde</span></label>
+        </div>
+      </div>
+    </div>`;
+
+  // enregistrement
+  for (const id of ["quality", "fps", "codec"]) {
+    const el = $<HTMLSelectElement>("#" + id);
+    el.value = String(cfg[id]);
+    el.onchange = () => setCfg(id, id === "fps" ? Number(el.value) : el.value).then(() => toast("Enregistrement relancé avec le nouveau réglage"));
+  }
+  fillSources();
+  $<HTMLSelectElement>("#source").onfocus = fillSources;
+  document.querySelectorAll<HTMLInputElement>("input[data-cfg]").forEach((el) => {
+    el.checked = !!cfg[el.dataset.cfg!];
+    el.onchange = () => setCfg(el.dataset.cfg!, el.checked);
+  });
+  const auto = $<HTMLInputElement>("#autostart");
+  auto.checked = !!cfg.autostart;
+  auto.onchange = () => invoke("set_autostart", { on: auto.checked }).catch((e) => { toast(String(e)); auto.checked = !auto.checked; });
+  // envoi
+  const lim = $<HTMLInputElement>("#limit");
+  const setLim = (v: number) => {
+    v = Math.max(1, Math.min(10000, Math.round(v) || 10));
+    lim.value = String(v);
+    document.querySelectorAll<HTMLElement>("#lim-presets .preset").forEach((b) => b.classList.toggle("on", Number(b.dataset.mb) === v));
+    if (v !== cfg.discord_limit_mb) setCfg("discord_limit_mb", v);
+  };
+  lim.value = String(cfg.discord_limit_mb);
+  setLim(cfg.discord_limit_mb);
+  lim.onchange = () => setLim(Number(lim.value));
+  $("#lim-m").onclick = () => setLim(Number(lim.value) - 5);
+  $("#lim-p").onclick = () => setLim(Number(lim.value) + 5);
+  document.querySelectorAll<HTMLElement>("#lim-presets .preset").forEach((b) => (b.onclick = () => setLim(Number(b.dataset.mb))));
+  const dir = $<HTMLInputElement>("#clipsdir");
+  invoke<string>("clips_dir").then((d) => (dir.value = d));
+  $("#btn-browse").onclick = async () => {
+    const d = await pickDir({ directory: true, defaultPath: dir.value, title: "Dossier des clips" });
+    if (typeof d === "string" && d) {
+      await setCfg("clips_dir", d);
+      dir.value = d;
+      refreshAll();
+      refreshExports();
+      toast("Dossier des clips changé");
+    }
+  };
+
+  // apparence
+  $("#go-perso").onclick = () => go("perso");
+  const modeBtns = () => document.querySelectorAll<HTMLElement>("#set-mode button").forEach((x) => x.classList.toggle("on", x.dataset.mode === (cfg.mode ?? "dark")));
+  document.querySelectorAll<HTMLButtonElement>("#set-mode button").forEach((x) => (x.onclick = async () => { await setMode(x.dataset.mode!); modeBtns(); }));
+  modeBtns();
+  perso = initPerso({ cfg, setCfg, toast, applyBackground, applyTheme: (n) => { applyTheme(n); modeBtns(); } });
+  applyBackground();
+
+  const sel = $<HTMLSelectElement>("#theme");
+  for (const [k, t] of Object.entries(THEMES as Record<string, Theme>)) sel.add(new Option(t.name, k, false, k === cfg.theme));
+  sel.onchange = () => { applyTheme(sel.value); setCfg("theme", sel.value); };   // plus besoin de relancer
+  const part = $<HTMLInputElement>("#particles");
+  part.checked = !!cfg.particles;
+  part.onchange = () => { fx.enabled = part.checked; fx.draw(); fx.setRunning(document.hasFocus()); setCfg("particles", part.checked); };
+  document.querySelectorAll<HTMLButtonElement>(".keycap[data-key]").forEach((b) => wireKeycap(b, b.dataset.key!));
+}
+
+async function fillSources() {
+  const sel = $<HTMLSelectElement>("#source");
+  const { screens, apps } = await invoke<{ screens: { index: number; width: number; height: number; primary: boolean }[]; apps: [string, string][] }>("capture_sources");
+  const cur = cfg.capture_mode === "app" && cfg.capture_exe ? "app:" + cfg.capture_exe : "screen:" + cfg.monitor;
+  sel.innerHTML = "";
+  const g1 = document.createElement("optgroup");
+  g1.label = "Écrans";
+  for (const s of screens) g1.append(new Option(`Écran ${s.index + 1} · ${s.width}×${s.height}${s.primary ? " (principal)" : ""}`, "screen:" + s.index));
+  const g2 = document.createElement("optgroup");
+  g2.label = "Une seule application";
+  const seen = new Set<string>();
+  for (const [exe, name] of apps) {
+    if (seen.has(exe.toLowerCase())) continue;
+    seen.add(exe.toLowerCase());
+    g2.append(new Option(name, "app:" + exe));
+  }
+  if (cur.startsWith("app:") && !seen.has(cfg.capture_exe.toLowerCase())) g2.append(new Option(`${cfg.capture_exe} (fermée pour l'instant)`, cur));
+  sel.append(g1, g2);
+  sel.value = cur;
+  sel.onchange = async () => {
+    const [kind, v] = [sel.value.slice(0, sel.value.indexOf(":")), sel.value.slice(sel.value.indexOf(":") + 1)];
+    if (kind === "screen") { await setCfg("capture_exe", ""); await setCfg("monitor", Number(v)); await setCfg("capture_mode", "screen"); }
+    else { await setCfg("capture_exe", v); await setCfg("capture_mode", "app"); }
+    toast(kind === "screen" ? `FlashRec filme l'écran ${Number(v) + 1}` : `FlashRec ne filme plus que ${sel.selectedOptions[0].text}`);
+  };
+}
+
+// ------------------------------------------------------------------ choix d'une touche
+function keyName(e: KeyboardEvent): string | null {
+  if (["Control", "Shift", "Alt", "Meta", "AltGraph"].includes(e.key)) return null;
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  let k = e.code;
+  if (/^F\d+$/.test(k)) k = k;
+  else if (k.startsWith("Key")) k = k.slice(3);
+  else if (k.startsWith("Digit")) k = k.slice(5);
+  else if (k.startsWith("Numpad") && /\d$/.test(k)) k = "Num" + k.slice(6);
+  else k = ({ Insert: "Ins", Delete: "Del", Home: "Home", End: "End", PageUp: "PgUp", PageDown: "PgDown",
+    Pause: "Pause", ScrollLock: "ScrollLock", PrintScreen: "Print", Space: "Space" } as Record<string, string>)[k] ?? "";
+  if (!k) return "";
+  return [...parts, k].join("+");
+}
+
+function refreshKeycaps() {
+  document.querySelectorAll<HTMLButtonElement>(".keycap[data-key]").forEach((b) => {
+    if (!b.classList.contains("capturing")) b.textContent = cfg[b.dataset.key!];
+  });
+  updateRecMenu();
+}
+
+function wireKeycap(b: HTMLButtonElement, key: string) {
+  b.textContent = cfg[key];
+  b.onclick = () => {
+    if (b.classList.contains("capturing")) return;
+    b.classList.add("capturing");
+    invoke("hotkeys_suspend");
+    b.textContent = "Appuie sur une touche…";
+    const stop = () => { invoke("hotkeys_resume"); b.classList.remove("capturing"); window.removeEventListener("keydown", onKey, true); b.blur(); refreshKeycaps(); };
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault(); e.stopPropagation();
+      if (e.key === "Escape") return stop();
+      const k = keyName(e);
+      if (k === null) return;
+      if (k === "") { b.textContent = "Touche non gérée, essaie une autre…"; return; }
+      const other = key === "hotkey" ? "screenshot_hotkey" : "hotkey";
+      if (k.toLowerCase() === String(cfg[other]).toLowerCase()) {
+        toast(`${k} sert déjà pour ${key === "hotkey" ? "la capture d'écran" : "sauvegarder un clip"}.`);
+        return stop();
+      }
+      setCfg(key, k).then(() => toast(`Nouvelle touche ${key === "hotkey" ? "clip" : "capture"} : ${k}`));
+      stop();
+    };
+    window.addEventListener("keydown", onKey, true);
+    b.addEventListener("blur", () => b.classList.contains("capturing") && stop(), { once: true });
+  };
+}
+
+// ------------------------------------------------------------------ menu du bas : durée + touches
+function updateRecMenu() {
+  $("#recmenu").innerHTML = `${icon("clock", 17)}<span>${durShort(cfg.save_seconds)}  /  ${cfg.hotkey}</span>`;
+}
+
+function openRecMenu(anchor?: HTMLElement) {
+  document.querySelector(".pop")?.remove();
+  const pop = document.createElement("div");
+  pop.className = "pop";
+  pop.innerHTML = `<div class="section">Durée du clip</div><div class="small" style="margin:2px 0 6px">Ce qui est gardé quand tu sauvegardes</div>
+    ${DURATIONS.map((s) => `<button class="opt${s === cfg.save_seconds ? " on" : ""}" data-s="${s}">${s === cfg.save_seconds ? icon("check", 16) : ""}${durLong(s)}</button>`).join("")}
+    <hr><div class="section">Touche pour sauvegarder</div><button class="keycap" data-key="hotkey"></button>
+    <div class="section" style="margin-top:12px">Touche capture d'écran</div><button class="keycap" data-key="screenshot_hotkey"></button>
+    <div class="small" style="margin-top:8px">Clique sur la touche, puis appuie sur celle que tu veux (Ctrl / Alt / Maj possibles). Échap annule.</div>`;
+  document.body.append(pop);
+  if (anchor) {
+    const r = anchor.getBoundingClientRect();
+    pop.style.left = `${r.right + 8}px`;
+    pop.style.top = `${Math.max(8, r.top)}px`;
+  } else {
+    const r = $("#recmenu").getBoundingClientRect();
+    pop.style.left = `${r.right - 290}px`;
+    pop.style.top = `${r.top - pop.offsetHeight - 8}px`;
+  }
+  pop.querySelectorAll<HTMLButtonElement>(".opt").forEach((b) => (b.onclick = () => {
+    setCfg("save_seconds", Number(b.dataset.s));
+    updateRecMenu();
+    pop.remove();
+  }));
+  pop.querySelectorAll<HTMLButtonElement>(".keycap").forEach((b) => wireKeycap(b, b.dataset.key!));
+  setTimeout(() => {
+    const close = (e: MouseEvent) => {
+      if (!pop.contains(e.target as Node)) { pop.remove(); window.removeEventListener("mousedown", close, true); }
+    };
+    window.addEventListener("mousedown", close, true);
+  });
+}
+
+// ------------------------------------------------------------------ démarrage
+window.addEventListener("DOMContentLoaded", async () => {
+  cfg = await invoke<Cfg>("get_config");
+  fx.enabled = !!cfg.particles;
+  applyTheme(cfg.theme);
+  buildNav();
+  buildPages();
+  buildQuick();
+  go("clips");
+  initLibrary({
+    toast, cfg: () => cfg,
+    openEditor: (p) => { openEditor(p); go("editor"); },
+    openViewer: (c, list, from) => openViewer(c, list, from),
+  });
+  initViewer({
+    toast, go,
+    openEditor: (p) => { openEditor(p); go("editor"); },
+    onChanged: () => { refreshAll(); refreshExports(); },
+  });
+  initEditor({
+    toast, cfg: () => cfg, setCfg,
+    onClose: () => { go("clips"); refreshAll(); },
+    onChanged: () => { refreshAll(); refreshExports(); },
+  });
+  $("#btn-min").innerHTML = icon("minus", 16);
+  $("#btn-close").innerHTML = icon("close", 15);
+  $("#btn-min").onclick = () => win.minimize();
+  $("#btn-close").onclick = () => win.close();
+  $("#btn-pause").onclick = () => invoke("toggle_pause");
+  const showStatus = (s: { state: string; msg: string; desc: string }) => {
+    const paused = s.state === "paused";
+    $("#btn-pause").innerHTML = icon(paused ? "play" : "pause", 18);
+    $("#btn-pause").title = paused ? "Reprendre l'enregistrement" : "Mettre l'enregistrement en pause";
+    if (s.state === "error") toast(s.msg, 5000);
+  };
+  showStatus(await invoke("rec_status"));
+  listen<{ state: string; msg: string; desc: string }>("rec-status", (e) => showStatus(e.payload));
+  listen<string>("toast", (e) => toast(e.payload, 5000));
+  listen("clip-saving", () => toast("Sauvegarde du clip…"));
+  listen<{ path: string; duration: number }>("clip-saved", (e) => {
+    toast(`Clip sauvegardé (${Math.round(e.payload.duration)} s)`);
+    refreshAll();
+    if (cfg.open_editor_after_save && !editorOpen()) { openEditor(e.payload.path); go("editor"); }
+  });
+  listen<string>("clip-failed", (e) => toast(e.payload, 6000));
+  listen("screenshot", () => { toast("Capture d'écran enregistrée et copiée (Ctrl+V pour la coller)"); refreshCaptures(); });
+  $("#recmenu").onclick = () => openRecMenu();
+  updateRecMenu();
+  initAccount(toast);
+  initCaptures(toast);
+  selftest();
+  window.addEventListener("focus", () => { fx.setRunning(true); const v = $<HTMLVideoElement>("#bg-video"); if (v.getAttribute("src")) v.play().catch(() => {}); });
+  window.addEventListener("blur", () => { fx.setRunning(false); $<HTMLVideoElement>("#bg-video").pause(); });
+  fx.setRunning(document.hasFocus());
+  document.addEventListener("contextmenu", (e) => e.preventDefault());
+});
+
+// ------------------------------------------------------------------ auto-test (développement)
+async function selftest() {
+  const mode = await invoke<string>("selftest_mode");
+  if (mode === "fullscreen") return selftestFs();
+  if (mode === "style") {
+    const arg = await invoke<string>("selftest_mode_arg");   // "builtin:xxx|light"
+    const [bgv, md] = arg.split("|");
+    await setCfg("bg_image", bgv); await setCfg("mode", md || "dark"); await setCfg("bg_dim", 40); await setCfg("bg_blur", 0);
+    applyTheme(cfg.theme); applyBackground();
+    go("perso");
+    setTimeout(() => { const v = $<HTMLVideoElement>("#bg-video"); invoke("selftest_log", { msg: `video src=${v.getAttribute("src")} ready=${v.readyState} paused=${v.paused} t=${v.currentTime.toFixed(2)} size=${v.videoWidth}x${v.videoHeight} display=${getComputedStyle(v).display} err=${v.error?.code}` }); }, 3000);
+    setTimeout(() => go("clips"), 6000);
+    setTimeout(() => { go("settings"); setTimeout(() => document.querySelector("#go-perso")?.scrollIntoView({ block: "center" }), 300); }, 13000);
+    setTimeout(async () => {
+      const clips = await invoke<{ path: string; name: string }[]>("list_clips", { folder: null });
+      openEditor(clips.find((c) => c.name === "Clip_2026-12-08_21-06-39")!.path); go("editor");
+    }, 15000);
+    return;
+  }
+  if (mode !== "editor") return;
+  const { _ed } = await import("./editor");
+  const log = (m: string) => invoke("selftest_log", { msg: m });
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const until = async (f: () => any, ms = 20000) => { const t = Date.now(); while (!f() && Date.now() - t < ms) await wait(100); return f(); };
+  try {
+    const clips = await invoke<{ path: string; name: string }[]>("list_clips", { folder: null });
+    const src = clips.find((c) => c.name === "Clip_2026-12-08_21-06-39")!;
+    openEditor(src.path); go("editor");
+    await until(() => _ed()?.info && _ed().buffers.length);
+    const e = _ed();
+    await log(`état: info=${!!e?.info} audio=${e?.buffers?.length} msg=${document.querySelector("#ed-aload")?.textContent} cache=${(document.querySelector("#ed-aload") as HTMLElement)?.style.display}`);
+    await log(`ouvert: pistes=${JSON.stringify(e.names)} durée=${e.dur} audio=${e.buffers.length}`);
+    e.video.play(); await wait(1500);
+    await log(`lecture: t=${e.video.currentTime.toFixed(2)} sources=${e.sources.length} ctx=${e.audio.state}`);
+    e.video.pause();
+    e.seek(2); await wait(300); e.markIn();
+    e.seek(8); await wait(300); e.markOut();
+    e.toggleMic();
+    await log(`découpe: ${e.tin.toFixed(2)}→${e.tout.toFixed(2)} modifié=${e.modified()} undo=${e.undoStack.length}`);
+    e.undo(); await log(`après annuler: micro coupé=${e.tracks[e.names.indexOf("Micro")].muted}`);
+    e.redo(); await log(`après rétablir: micro coupé=${e.tracks[e.names.indexOf("Micro")].muted}`);
+    await wait(600);
+    await log(`estimation: ${document.querySelector("#ed-est")!.textContent}`);
+    const t0 = Date.now();
+    await e.export("discord");
+    await log(`export discord: ${document.querySelector("#ed-rname")?.textContent} · ${document.querySelector("#ed-rsub")?.textContent} · ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+    await e.export("hq");
+    await log(`export HQ: ${document.querySelector("#ed-rname")?.textContent} · ${document.querySelector("#ed-rsub")?.textContent}`);
+    const ok = await e.save(false);
+    await log(`sauvegarde copie: ${ok} → ${e.path}`);
+    await until(() => _ed()?.info && _ed().buffers.length);
+    await log(`rechargé: pistes=${JSON.stringify(_ed().names)} durée=${_ed().dur.toFixed(2)}`);
+    await log("FIN");
+  } catch (err) {
+    await log(`ERREUR: ${err}`);
+  }
+}
+
+async function selftestFs() {
+  const { _ed } = await import("./editor");
+  const log = (m: string) => invoke("selftest_log", { msg: m });
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  try {
+    const clips = await invoke<{ path: string; name: string }[]>("list_clips", { folder: null });
+    openEditor(clips.find((c) => c.name === "Clip_2026-12-08_21-06-39")!.path); go("editor");
+    for (let i = 0; i < 200 && !(_ed()?.info); i++) await wait(100);
+    const e = _ed();
+    await wait(800);
+    await e.toggleFullscreen();
+    await wait(1200);
+    const r = (document.querySelector("#ed-vbox") as HTMLElement).getBoundingClientRect();
+    const bar = getComputedStyle(document.querySelector(".fs-bar")!).display;
+    await log(`plein écran: fenêtre=${await win.isFullscreen()} vidéo=${Math.round(r.width)}x${Math.round(r.height)} écran=${screen.width}x${screen.height} barre=${bar}`);
+    e.onKey(new KeyboardEvent("keydown", { key: "Escape" }));
+    await wait(1200);
+    const r2 = (document.querySelector("#ed-vbox") as HTMLElement).getBoundingClientRect();
+    await log(`après Échap: fenêtre=${await win.isFullscreen()} vidéo=${Math.round(r2.width)}x${Math.round(r2.height)} éditeur ouvert=${!!_ed()}`);
+    await log("FIN");
+  } catch (err) { await log(`ERREUR: ${err}`); }
+}
