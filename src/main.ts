@@ -138,6 +138,14 @@ function buildQuick() {
   }
   updateModeBtn();
   initBell();
+  loadKeyLabels();
+  // F11 : plein écran (et Échap pour en sortir)
+  window.addEventListener("keydown", async (e) => {
+    if (document.body.classList.contains("ed-full")) return;   // l'éditeur gère son propre plein écran
+    const w = getCurrentWindow();
+    if (e.key === "F11") { e.preventDefault(); await w.setFullscreen(!(await w.isFullscreen())).catch(() => {}); }
+    else if (e.key === "Escape" && (await w.isFullscreen().catch(() => false))) await w.setFullscreen(false).catch(() => {});
+  });
 }
 
 // ------------------------------------------------------------------ petits messages
@@ -187,12 +195,14 @@ function buildNav() {
   // menu replié (icônes seules)
   const col = $("#sb-collapse");
   const applyCollapse = () => {
-    document.body.classList.toggle("sb-mini", !!cfg.sidebar_mini);
+    // fenêtre étroite (portable) : menu replié tout seul pour laisser la place au contenu
+    document.body.classList.toggle("sb-mini", !!cfg.sidebar_mini || window.innerWidth < 1180);
     col.innerHTML = icon("panel", 17);
     col.title = cfg.sidebar_mini ? "Déplier le menu" : "Replier le menu";
   };
   col.onclick = () => { setCfg("sidebar_mini", !cfg.sidebar_mini); applyCollapse(); };
   applyCollapse();
+  window.addEventListener("resize", applyCollapse);
 }
 
 
@@ -435,26 +445,57 @@ function keyName(e: KeyboardEvent): string | null {
   if (e.ctrlKey) parts.push("Ctrl");
   if (e.altKey) parts.push("Alt");
   if (e.shiftKey) parts.push("Shift");
+  if (e.metaKey) parts.push("Win");
+  // nom de la touche d'après sa place sur le clavier (marche en AZERTY comme en QWERTY)
   let k = e.code;
   if (/^F\d+$/.test(k)) k = k;
   else if (k.startsWith("Key")) k = k.slice(3);
   else if (k.startsWith("Digit")) k = k.slice(5);
   else if (k.startsWith("Numpad") && /\d$/.test(k)) k = "Num" + k.slice(6);
   else k = ({ Insert: "Ins", Delete: "Del", Home: "Home", End: "End", PageUp: "PgUp", PageDown: "PgDown",
-    Pause: "Pause", ScrollLock: "ScrollLock", PrintScreen: "Print", Space: "Space" } as Record<string, string>)[k] ?? "";
+    Pause: "Pause", ScrollLock: "ScrollLock", PrintScreen: "Print", Space: "Space", Tab: "Tab", Enter: "Enter",
+    Backspace: "Backspace", CapsLock: "CapsLock", NumLock: "NumLock", ContextMenu: "Menu",
+    ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right",
+    NumpadAdd: "NumAdd", NumpadSubtract: "NumSub", NumpadMultiply: "NumMul", NumpadDivide: "NumDiv",
+    NumpadDecimal: "NumDec", NumpadEnter: "NumEnter",
+    Minus: "Minus", Equal: "Equal", BracketLeft: "BracketLeft", BracketRight: "BracketRight", Semicolon: "Semicolon",
+    Quote: "Quote", Backquote: "Backquote", Backslash: "Backslash", Comma: "Comma", Period: "Period", Slash: "Slash",
+    IntlBackslash: "IntlBackslash" } as Record<string, string>)[k] ?? "";
   if (!k) return "";
   return [...parts, k].join("+");
 }
 
+/** Ce qui est affiché sur la touche : le vrai caractère du clavier de l'utilisateur quand on le connaît. */
+const keyLabels: Record<string, string> = {};
+const LABEL_CODES: Record<string, string> = { Minus: "Minus", Equal: "Equal", BracketLeft: "BracketLeft", BracketRight: "BracketRight",
+  Semicolon: "Semicolon", Quote: "Quote", Backquote: "Backquote", Backslash: "Backslash", Comma: "Comma", Period: "Period",
+  Slash: "Slash", IntlBackslash: "IntlBackslash" };
+async function loadKeyLabels() {
+  try {
+    const map = await (navigator as any).keyboard?.getLayoutMap?.();
+    if (!map) return;
+    for (const l of "ABCDEFGHIJKLMNOPQRSTUVWXYZ") { const c = map.get("Key" + l); if (c) keyLabels[l] = c.toUpperCase(); }
+    for (let d = 0; d <= 9; d++) { const c = map.get("Digit" + d); if (c) keyLabels[String(d)] = c.toUpperCase(); }
+    for (const [code, name] of Object.entries(LABEL_CODES)) { const c = map.get(code); if (c) keyLabels[name] = c; }
+    refreshKeycaps();
+  } catch { /* pas grave : on garde les noms */ }
+}
+const NICE: Record<string, string> = { NumAdd: "Num +", NumSub: "Num −", NumMul: "Num ×", NumDiv: "Num ÷", NumDec: "Num .",
+  NumEnter: "Num ↵", Up: "↑", Down: "↓", Left: "←", Right: "→", Enter: "↵", Backspace: "⌫", PgDown: "PgDn", Print: "PrtSc",
+  CapsLock: "Caps", NumLock: "NumLk" };
+export function keyLabel(k: string): string {
+  return String(k || "").split("+").map((p) => keyLabels[p] ?? NICE[p] ?? p.replace(/^Num(\d)$/, "Num $1")).join(" + ");
+}
+
 function refreshKeycaps() {
   document.querySelectorAll<HTMLButtonElement>(".keycap[data-key]").forEach((b) => {
-    if (!b.classList.contains("capturing")) b.textContent = cfg[b.dataset.key!];
+    if (!b.classList.contains("capturing")) b.textContent = keyLabel(cfg[b.dataset.key!]);
   });
   updateRecMenu();
 }
 
 function wireKeycap(b: HTMLButtonElement, key: string) {
-  b.textContent = cfg[key];
+  b.textContent = keyLabel(cfg[key]);
   b.onclick = () => {
     if (b.classList.contains("capturing")) return;
     b.classList.add("capturing");
@@ -469,10 +510,10 @@ function wireKeycap(b: HTMLButtonElement, key: string) {
       if (k === "") { b.textContent = "Touche non gérée, essaie une autre…"; return; }
       const other = key === "hotkey" ? "screenshot_hotkey" : "hotkey";
       if (k.toLowerCase() === String(cfg[other]).toLowerCase()) {
-        toast(`${k} sert déjà pour ${key === "hotkey" ? "la capture d'écran" : "sauvegarder un clip"}.`);
+        toast(`${keyLabel(k)} sert déjà pour ${key === "hotkey" ? "la capture d'écran" : "sauvegarder un clip"}.`);
         return stop();
       }
-      setCfg(key, k).then(() => toast(`Nouvelle touche ${key === "hotkey" ? "clip" : "capture"} : ${k}`));
+      setCfg(key, k).then(() => toast(`Nouvelle touche ${key === "hotkey" ? "clip" : "capture"} : ${keyLabel(k)}`));
       stop();
     };
     window.addEventListener("keydown", onKey, true);
@@ -482,7 +523,7 @@ function wireKeycap(b: HTMLButtonElement, key: string) {
 
 // ------------------------------------------------------------------ menu du bas : durée + touches
 function updateRecMenu() {
-  $("#recmenu").innerHTML = `${icon("clock", 17)}<span>${durShort(cfg.save_seconds)}  /  ${cfg.hotkey}</span>`;
+  $("#recmenu").innerHTML = `${icon("clock", 17)}<span>${durShort(cfg.save_seconds)}  /  ${keyLabel(cfg.hotkey)}</span>`;
 }
 
 function openRecMenu(anchor?: HTMLElement) {

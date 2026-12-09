@@ -2,6 +2,7 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { icon } from "./icons";
+import { keyLabel } from "./main";
 
 export type Clip = {
   path: string; name: string; size: number; mtime: number; duration: number;
@@ -272,7 +273,7 @@ export async function refreshClips() {
   empty.style.display = clips.length ? "none" : "";
   empty.innerHTML = curFolder
     ? "Ce dossier est vide.<br>Retourne dans Mes clips et glisse un clip sur ce dossier."
-    : `Aucun clip pour l'instant.<br>En jeu, appuie sur <b>${esc(ctx.cfg().hotkey)}</b> : les dernières secondes arrivent ici.`;
+    : `Aucun clip pour l'instant.<br>En jeu, appuie sur <b>${esc(keyLabel(ctx.cfg().hotkey))}</b> : les dernières secondes arrivent ici.`;
   buildChips();
   applyFilter();
   if (!curFolder) {

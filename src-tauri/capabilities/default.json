@@ -19,6 +19,7 @@
     "updater:default",
     "process:allow-restart",
     "opener:allow-open-url",
-    "core:window:allow-set-fullscreen"
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-is-fullscreen"
   ]
 }

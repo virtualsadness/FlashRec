@@ -483,6 +483,22 @@ fn delete_background(path: String) -> Result<(), String> {
     std::fs::remove_file(p).map_err(|e| e.to_string())
 }
 
+/// Taille de départ adaptée à l'écran : 1420×880 au plus, sinon ~90 % de la zone utile (portable 1366×768),
+/// centrée. F11 passe en plein écran.
+fn fit_to_screen(w: &tauri::WebviewWindow) {
+    let Ok(Some(m)) = w.current_monitor().or_else(|_| w.primary_monitor()) else { return };
+    let scale = m.scale_factor();
+    let area = m.work_area();
+    let (aw, ah) = (area.size.width as f64 / scale, area.size.height as f64 / scale);
+    let width = 1420f64.min((aw * 0.92).floor());
+    let height = 880f64.min((ah * 0.92).floor());
+    let _ = w.set_min_size(Some(tauri::LogicalSize::new(width.min(900.0), height.min(560.0))));
+    let _ = w.set_size(tauri::LogicalSize::new(width, height));
+    let x = area.position.x as f64 / scale + (aw - width) / 2.0;
+    let y = area.position.y as f64 / scale + (ah - height) / 2.0;
+    let _ = w.set_position(tauri::LogicalPosition::new(x.max(0.0), y.max(0.0)));
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -523,7 +539,7 @@ pub fn run() {
                             screenshot_now(&core);
                         }
                     }
-                    HotkeyEvent::Failed(_, msg) => {
+                    HotkeyEvent::Failed(msg) => {
                         let _ = handle.emit("toast", msg);
                     }
                 }),
@@ -606,6 +622,9 @@ pub fn run() {
                     log(format!("capture : {:?} en {} ms", screenshot::take(&shots, 0, 0), t.elapsed().as_millis()));
                 });
             }
+            if let Some(w) = app.get_webview_window("main") {
+                fit_to_screen(&w);
+            }
             // lancé avec Windows : discret, seulement l'icône près de l'horloge
             if cfg!(debug_assertions) && std::env::var("FLASHREC_SELFTEST").is_ok() {
                 // auto-test : fenêtre hors de l'écran, sans prendre le clavier ni apparaître dans la barre des tâches
@@ -613,6 +632,10 @@ pub fn run() {
                     let _ = w.set_focusable(false);
                     let _ = w.set_skip_taskbar(true);
                     let _ = w.set_position(tauri::PhysicalPosition::new(-4000, 100));
+                    if let Some((tw, th)) = std::env::var("FLASHREC_TEST_SIZE").ok().and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse::<f64>().ok()?, b.parse::<f64>().ok()?)))) {
+                        let _ = w.set_min_size(None::<tauri::LogicalSize<f64>>);
+                        let _ = w.set_size(tauri::LogicalSize::new(tw, th));
+                    }
                     let _ = w.show();
                 }
             } else if !std::env::args().any(|a| a == "--background") {
