@@ -13,6 +13,7 @@ import { capturesPageHtml, initCaptures, refreshCaptures } from "./captures";
 import { watchPageHtml, initViewer, openViewer, stopViewer } from "./viewer";
 import { persoPageHtml, initPerso, isVideo, bgUrl, bgName, validBg } from "./personalize";
 import { setLang, currentLang, LANGS } from "./i18n";
+import { notify, toggleBell, initBell } from "./notify";
 
 type Cfg = Record<string, any>;
 type Theme = Record<string, string>;
@@ -121,6 +122,7 @@ function buildQuick() {
           document.querySelectorAll<HTMLElement>(".swatch").forEach((x) => x.classList.toggle("on", x.title === t.name));
         }] as [string, string, () => void]));
     }],
+    ["q-bell", "bell", "Notifications", (b) => toggleBell(b)],
     ["q-set", "settings", "Réglages", () => go("settings")],
   ];
   for (const [id, ic, tip, fn] of items) {
@@ -133,6 +135,7 @@ function buildQuick() {
     q.append(b);
   }
   updateModeBtn();
+  initBell();
 }
 
 // ------------------------------------------------------------------ petits messages
@@ -548,7 +551,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     const paused = s.state === "paused";
     $("#btn-pause").innerHTML = icon(paused ? "play" : "pause", 18);
     $("#btn-pause").title = paused ? "Reprendre l'enregistrement" : "Mettre l'enregistrement en pause";
-    if (s.state === "error") toast(s.msg, 5000);
+    if (s.state === "error") { toast(s.msg, 5000); notify("error", "Problème d'enregistrement", { id: `rec-${s.msg}`, body: s.msg }); }
   };
   showStatus(await invoke("rec_status"));
   listen<{ state: string; msg: string; desc: string }>("rec-status", (e) => showStatus(e.payload));
@@ -556,10 +559,12 @@ window.addEventListener("DOMContentLoaded", async () => {
   listen("clip-saving", () => toast("Sauvegarde du clip…"));
   listen<{ path: string; duration: number }>("clip-saved", (e) => {
     toast(`Clip sauvegardé (${Math.round(e.payload.duration)} s)`);
+    const p = e.payload.path;
+    notify("clip", `Clip sauvegardé (${Math.round(e.payload.duration)} s)`, { quiet: true, body: p.split(/[\\/]/).pop()?.replace(/\.mp4$/i, ""), action: () => { openEditor(p); go("editor"); } });
     refreshAll();
     if (cfg.open_editor_after_save && !editorOpen()) { openEditor(e.payload.path); go("editor"); }
   });
-  listen<string>("clip-failed", (e) => toast(e.payload, 6000));
+  listen<string>("clip-failed", (e) => { toast(e.payload, 6000); notify("error", "Clip non sauvegardé", { body: e.payload }); });
   listen("screenshot", () => { toast("Capture d'écran enregistrée et copiée (Ctrl+V pour la coller)"); refreshCaptures(); });
   $("#recmenu").onclick = () => openRecMenu();
   updateRecMenu();
@@ -586,6 +591,19 @@ async function selftest() {
     setTimeout(() => (document.querySelector("#upd-pill") as HTMLElement)?.click(), 2500);
     setTimeout(() => { document.querySelector("#upd-pop")?.remove(); go("settings"); }, 6000);
     setTimeout(() => go("about"), 9000);
+    return;
+  }
+  if (mode === "bell") {
+    const arg = await invoke<string>("selftest_mode_arg");   // langue
+    await setCfg("bg_image", "builtin:w019"); await setCfg("bg_dim", 30); await setCfg("bg_blur", 0);
+    applyTheme(cfg.theme); applyBackground();
+    setLang(arg || "fr");
+    const { showBanner } = await import("./account");
+    showBanner({ version: "2.1.3", body: "- Nouveautés", rawJson: {}, downloadAndInstall: async () => {} } as any);
+    notify("clip", "Clip sauvegardé (30 s)", { quiet: true, body: "Clip_2026-12-09_18-02-11" });
+    notify("error", "Clip non sauvegardé", { body: "Plus de place sur le disque D:" });
+    notify("update", "Version 2.1.3 disponible", { id: "update-2.1.3", body: "Clique pour voir les nouveautés et mettre à jour", action: () => {} });
+    setTimeout(() => (document.querySelector("#q-bell") as HTMLElement)?.click(), 2500);
     return;
   }
   if (mode === "strings") {

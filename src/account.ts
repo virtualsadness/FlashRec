@@ -6,6 +6,7 @@ import { icon } from "./icons";
 import { menu } from "./library";
 import CHANGELOG from "./changelog.json";
 import { currentLang } from "./i18n";
+import { notify, unnotify } from "./notify";
 
 type Account = { id: string; username: string; name: string; avatar: string };
 let toast: (t: string, ms?: number) => void;
@@ -90,6 +91,11 @@ async function checkUpdate(manual: boolean) {
         announced = pending.version;
       }
       showBanner(pending);
+      const u = pending;
+      notify("update", `Version ${u.version} disponible`, {
+        id: `update-${u.version}`, body: "Clique pour voir les nouveautés et mettre à jour",
+        action: () => (document.querySelector("#upd-pill") as HTMLElement | null)?.click(),
+      });
     }
   } catch {
     if (lbl && manual) lbl.textContent = "Impossible de vérifier pour l'instant (pas de connexion ou serveur indisponible).";
@@ -231,9 +237,18 @@ export async function initAccount(t: (t: string, ms?: number) => void) {
   toast = t;
   renderAccount();
   const v = document.querySelector("#app-ver");
-  if (v) v.textContent = await invoke<string>("app_version");
+  const ver = await invoke<string>("app_version");
+  if (v) v.textContent = ver;
+  // juste après une mise à jour : on le dit, et l'annonce de cette version n'a plus lieu d'être
+  const last = localStorage.getItem("flashrec.version");
+  if (last && last !== ver) {
+    const r = CHANGELOG.find((c) => c.version === ver);
+    notify("info", `FlashRec mis à jour en version ${ver}`, { id: `updated-${ver}`, body: r?.title, action: () => document.querySelector<HTMLElement>('.nav[data-page="about"]')?.click() });
+  }
+  localStorage.setItem("flashrec.version", ver);
+  unnotify(`update-${ver}`);
   const b = document.querySelector<HTMLElement>("#btn-upd");
   if (b) b.onclick = () => checkUpdate(true);
   setTimeout(() => checkUpdate(false).then(() => { started = true; }), 4000);
-  setInterval(() => checkUpdate(false), 20 * 60_000); // toutes les 20 min : le bouton apparaît sans relancer
+  setInterval(() => checkUpdate(false), 3 * 60_000); // toutes les 3 min : le bouton et la notification arrivent sans relancer
 }

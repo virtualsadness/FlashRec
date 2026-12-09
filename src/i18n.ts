@@ -32,6 +32,11 @@ const LOCALE: Record<string, string> = { zh: "zh-CN", en: "en-US", ko: "ko-KR", 
 const SCREEN: Record<string, [string, string]> = { zh: ["屏幕", "主屏幕"], en: ["Screen", "primary"], ko: ["화면", "기본"], ru: ["Экран", "основной"],
   ja: ["画面", "メイン"], de: ["Bildschirm", "Hauptbildschirm"], tw: ["螢幕", "主螢幕"], tr: ["Ekran", "birincil"] };
 const FOND: Record<string, string> = { zh: "壁纸", en: "Wallpaper", ko: "배경화면", ru: "Обои", ja: "壁紙", de: "Hintergrund", tw: "桌布", tr: "Duvar kağıdı" };
+const UPDATED: Record<string, (v: string) => string> = {
+  zh: (v) => `FlashRec 已更新到 ${v} 版`, en: (v) => `FlashRec updated to version ${v}`, ko: (v) => `FlashRec가 버전 ${v}(으)로 업데이트됨`,
+  ru: (v) => `FlashRec обновлён до версии ${v}`, ja: (v) => `FlashRec をバージョン ${v} に更新しました`, de: (v) => `FlashRec auf Version ${v} aktualisiert`,
+  tw: (v) => `FlashRec 已更新到 ${v} 版`, tr: (v) => `FlashRec ${v} sürümüne güncellendi`,
+};
 const MOIS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
 
 function one(s: string): string | null {
@@ -50,6 +55,7 @@ function one(s: string): string | null {
   if ((m = s.match(/^([\d.,]+) (Mo|Go)$/))) return `${m[1]} ${m[2] === "Mo" ? w.mb : w.gb}`;
   if ((m = s.match(/^(\d+) clips?$/))) return w.clips(Number(m[1]));
   if ((m = s.match(/^Version (\S+) disponible$/))) return w.avail(m[1]);
+  if ((m = s.match(/^FlashRec mis à jour en version (\S+)$/))) return (UPDATED[lang] ?? UPDATED.en)(m[1]);
   if ((m = s.match(/^Dernière vérification : (.+)$/))) return w.last(m[1]);
   if ((m = s.match(/^Son : (\d+) pistes$/))) return w.tracks(m[1]);
   if ((m = s.match(/^Clip sauvegardé \((\d+) s\)$/))) return w.saved(m[1]);
