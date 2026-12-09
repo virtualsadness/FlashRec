@@ -1,5 +1,15 @@
 [
   {
+    "version": "2.1.5",
+    "date": "2026-12-09",
+    "title": "Stabilité",
+    "items": [
+      "FlashRec ne se ferme plus en changeant l'appli filmée",
+      "Export Discord plus fiable",
+      "Les erreurs sont notées dans le journal au lieu de fermer l'appli"
+    ]
+  },
+  {
     "version": "2.1.4",
     "date": "2026-12-09",
     "title": "Raccourcis et petits écrans",
