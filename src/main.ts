@@ -582,7 +582,7 @@ async function selftest() {
     applyTheme(cfg.theme); applyBackground();
     setLang(arg || "en");
     const { showBanner } = await import("./account");
-    showBanner({ version: "2.0.2", body: ["## Nouveautés", "- Traduction en 9 langues", "- Effet verre plus transparent", "- Bouton de mise à jour en haut à droite"].join("\n"), downloadAndInstall: async () => {} } as any);
+    showBanner({ version: "2.0.2", body: ["## Nouveautés", "- Traduction en 9 langues", "- Effet verre plus transparent", "- Bouton de mise à jour en haut à droite"].join("\n"), rawJson: { notes_i18n: { en: ["Translated line one", "Translated line two"] } }, downloadAndInstall: async () => {} } as any);
     setTimeout(() => (document.querySelector("#upd-pill") as HTMLElement)?.click(), 2500);
     setTimeout(() => { document.querySelector("#upd-pop")?.remove(); go("settings"); }, 6000);
     setTimeout(() => go("about"), 9000);

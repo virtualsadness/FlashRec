@@ -5,6 +5,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { icon } from "./icons";
 import { menu } from "./library";
 import CHANGELOG from "./changelog.json";
+import { currentLang } from "./i18n";
 
 type Account = { id: string; username: string; name: string; avatar: string };
 let toast: (t: string, ms?: number) => void;
@@ -67,6 +68,8 @@ async function logout() {
 // ------------------------------------------------------------------ mises à jour
 let pending: Update | null = null;
 let checking = false;
+let announced: string | null = null;
+let started = false;
 
 async function checkUpdate(manual: boolean) {
   if (checking) return;
@@ -81,6 +84,11 @@ async function checkUpdate(manual: boolean) {
       if (manual) toast("FlashRec est à jour");
     } else {
       if (lbl) lbl.innerHTML = `<i class="dot paused"></i>Version ${esc(pending.version)} disponible`;
+      // trouvée pendant que l'appli tourne : on prévient une fois par version
+      if (!manual && announced !== pending.version) {
+        if (announced !== null || started) toast("Nouvelle version de FlashRec disponible : clique sur « Nouvelle version » en haut à droite", 8000);
+        announced = pending.version;
+      }
       showBanner(pending);
     }
   } catch {
@@ -127,7 +135,7 @@ export function showBanner(u: Update) {
     e.stopPropagation();
     const open = document.querySelector("#upd-pop");
     if (open) { closePop(); return; }
-    const n = notes(u.body);
+    const n = notesOf(u);
     const pop = document.createElement("div");
     pop.id = "upd-pop";
     pop.innerHTML = `<div class="up-head"><div class="up-logo">${icon("bolt", 24)}</div><div><b>FlashRec</b><small>v${esc(u.version)}</small></div></div>
@@ -154,6 +162,13 @@ function closePop() {
   setTimeout(() => p.remove(), 160);
 }
 
+/** Nouveautés dans la langue de l'appli : « notes_i18n » de latest.json, sinon le texte français. */
+function notesOf(u: Update): string[] {
+  const t = (u.rawJson?.notes_i18n as Record<string, unknown> | undefined)?.[currentLang()];
+  if (Array.isArray(t) && t.length && t.every((l) => typeof l === "string")) return t as string[];
+  return notes(u.body);
+}
+
 /** Notes de version (texte de la release GitHub) -> lignes sans puces ni titres. */
 function notes(body?: string): string[] {
   // les titres (« ## … ») et la ligne « **Installer** » de la page GitHub ne sont pas des nouveautés
@@ -166,7 +181,7 @@ function renderPending() {
   const box = document.querySelector<HTMLElement>("#upd-new");
   if (!box) return;
   if (!pending) { box.innerHTML = ""; return; }
-  const n = notes(pending.body);
+  const n = notesOf(pending);
   box.innerHTML = `<div class="ab-new">
     <div class="ab-new-head"><div><small>Nouvelle version</small><b>FlashRec ${esc(pending.version)}</b></div>
       <button class="btn primary" id="btn-install" style="margin:0">${icon("export", 16)}<span>Installer et relancer</span></button></div>
@@ -219,6 +234,6 @@ export async function initAccount(t: (t: string, ms?: number) => void) {
   if (v) v.textContent = await invoke<string>("app_version");
   const b = document.querySelector<HTMLElement>("#btn-upd");
   if (b) b.onclick = () => checkUpdate(true);
-  setTimeout(() => checkUpdate(false), 4000);
-  setInterval(() => checkUpdate(false), 6 * 3600_000);
+  setTimeout(() => checkUpdate(false).then(() => { started = true; }), 4000);
+  setInterval(() => checkUpdate(false), 20 * 60_000); // toutes les 20 min : le bouton apparaît sans relancer
 }
