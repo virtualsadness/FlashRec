@@ -419,7 +419,11 @@ pub fn export(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, s: &Expo
     };
     std::fs::create_dir_all(exports_dir).map_err(|e| e.to_string())?;
     let out = unique(exports_dir.join(format!("{}_{suffix}.mp4", src.file_stem().unwrap().to_string_lossy())));
-    let (t_in, t_out) = (s.t_in.max(0.0), s.t_out.min(info.duration.max(s.t_out)));
+    let end = if info.duration > 0.0 { info.duration } else { s.t_out };
+    let (t_in, t_out) = (s.t_in.clamp(0.0, end), s.t_out.min(end));
+    if t_out - t_in < 0.05 {
+        return Err("Sélection vide".into());
+    }
     let up = p.height > info.height;
 
     progress(app, 1.0, "Préparation du son…");

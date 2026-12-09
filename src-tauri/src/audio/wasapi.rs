@@ -133,7 +133,8 @@ impl Capture {
     /// Son d'un processus (et de ses enfants).
     pub fn process(pid: u32) -> windows::core::Result<Self> {
         unsafe {
-            let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            // sur le tas : si Windows répond en retard, ces données doivent encore exister
+            let mut params = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
                 ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
                 Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                     ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
@@ -141,27 +142,30 @@ impl Capture {
                         ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
                     },
                 },
-            };
-            let pv = BlobVariant {
+            });
+            let pv = Box::new(BlobVariant {
                 vt: 65, // VT_BLOB
                 r1: 0,
                 r2: 0,
                 r3: 0,
                 cb: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                data: &mut params as *mut _ as *mut u8,
-            };
+                data: &mut *params as *mut _ as *mut u8,
+            });
             let sig = Arc::new((Mutex::new(false), Condvar::new()));
             let handler: IActivateAudioInterfaceCompletionHandler = Done(sig.clone()).into();
             let path = HSTRING::from("VAD\\Process_Loopback");
             let op = ActivateAudioInterfaceAsync(
                 PCWSTR(path.as_ptr()),
                 &IAudioClient::IID,
-                Some(&pv as *const BlobVariant as *const PROPVARIANT),
+                Some(&*pv as *const BlobVariant as *const PROPVARIANT),
                 &handler,
             )?;
             let (m, c) = &*sig;
-            let (done, _) = c.wait_timeout_while(m.lock().unwrap(), Duration::from_secs(5), |d| !*d).unwrap();
+            let (done, _) = c.wait_timeout_while(m.lock().unwrap_or_else(|e| e.into_inner()), Duration::from_secs(5), |d| !*d).unwrap_or_else(|e| e.into_inner());
             if !*done {
+                // Windows n'a pas fini : il peut encore lire ces paramètres plus tard, on ne les rend pas
+                Box::leak(pv);
+                Box::leak(params);
                 return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_000Eu32 as i32)));
             }
             let mut hr = windows::core::HRESULT(0);

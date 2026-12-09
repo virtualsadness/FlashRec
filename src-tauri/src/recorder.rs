@@ -53,6 +53,8 @@ pub struct Recorder {
     cfg: Arc<Config>,
     st: Mutex<St>,
     save_lock: Mutex<()>,
+    /// une seule capture vidéo à la fois : la suivante attend que la précédente ait tout rendu
+    vslot: Mutex<()>,
     apps: Mutex<Option<AppAudio>>,
     mic: Mutex<Option<DeviceAudio>>,
     master: Mutex<Option<DeviceAudio>>,
@@ -109,6 +111,7 @@ impl Recorder {
                 app_fail_until: 0.0,
             }),
             save_lock: Mutex::new(()),
+            vslot: Mutex::new(()),
             apps: Mutex::new(None),
             mic: Mutex::new(None),
             master: Mutex::new(None),
@@ -222,22 +225,34 @@ impl Recorder {
     fn pick_source(&self) {
         let mode = self.cfg.get_str("capture_mode");
         let exe = self.cfg.get_str("capture_exe");
-        let mut st = self.st.lock().unwrap();
-        st.cur_hwnd = 0;
         if mode == "app" && !exe.is_empty() {
             let name = friendly_name(&exe);
-            if now() < st.app_fail_until {
+            if now() < self.st.lock().unwrap().app_fail_until {
+                let mut st = self.st.lock().unwrap();
+                st.cur_hwnd = 0;
                 st.status.desc = format!("Écran entier ({name} ne se laisse pas filmer, nouvel essai bientôt)");
                 return;
             }
-            st.cur_hwnd = find_window(&exe);
-            st.status.desc = if st.cur_hwnd != 0 { name } else { format!("Écran entier, en attendant {name}") };
+            // chercher la fenêtre SANS garder le verrou : lire le titre d'une fenêtre peut attendre la fenêtre
+            // de FlashRec elle-même, qui attendrait ce verrou (l'appli se figeait)
+            let hwnd = find_window(&exe);
+            let mut st = self.st.lock().unwrap();
+            st.cur_hwnd = hwnd;
+            st.status.desc = if hwnd != 0 { name } else { format!("Écran entier, en attendant {name}") };
         } else {
+            let mut st = self.st.lock().unwrap();
+            st.cur_hwnd = 0;
             st.status.desc = format!("Écran {}", self.cfg.get_u64("monitor") + 1);
         }
     }
 
     fn run_video(self: Arc<Self>, generation: u64) {
+        // changer de cible relançait la capture pendant que l'ancienne tournait encore : plusieurs captures
+        // et encodeurs en même temps sur la carte graphique, et FlashRec se fermait. On attend notre tour.
+        let _slot = self.vslot.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.alive(generation) {
+            return; // une relance plus récente a déjà pris la suite
+        }
         com_init();
         let mut fails = 0u32;
         while self.alive(generation) {

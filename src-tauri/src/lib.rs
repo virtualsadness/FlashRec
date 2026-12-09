@@ -507,8 +507,70 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+/// Note dans flashrec.log toute erreur interne (avec l'endroit du code) au lieu de fermer FlashRec sans rien dire.
+fn install_crash_log() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = info.payload().downcast_ref::<&str>().map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        let th = std::thread::current().name().unwrap_or("?").to_string();
+        recorder::log_event(&format!("ERREUR INTERNE (fil {th}) à {at} : {msg}"));
+        eprintln!("panic à {at} : {msg}");
+    }));
+    // plantage natif (pilote, Windows) : on note au moins le code et l'adresse
+    unsafe extern "system" fn on_crash(e: *const windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+        unsafe {
+            if let Some(r) = e.as_ref().and_then(|e| e.ExceptionRecord.as_ref()) {
+                use windows::Win32::System::LibraryLoader::*;
+                let addr = r.ExceptionAddress as usize;
+                let mut m = windows::Win32::Foundation::HMODULE::default();
+                let _ = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, windows::core::PCWSTR(addr as *const u16), &mut m);
+                let mut name = [0u16; 260];
+                let n = GetModuleFileNameW(Some(m), &mut name) as usize;
+                let module = String::from_utf16_lossy(&name[..n]);
+                let th = std::thread::current().name().unwrap_or("?").to_string();
+                recorder::log_event(&format!("PLANTAGE code {:#x} dans {} +{:#x} (fil {th})", r.ExceptionCode.0 as u32, module.rsplit('\\').next().unwrap_or(""), addr.wrapping_sub(m.0 as usize)));
+            }
+        }
+        0 // EXCEPTION_CONTINUE_SEARCH
+    }
+    unsafe {
+        windows::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(on_crash));
+    }
+    // développement : pile d'appels dès la première violation d'accès / corruption du tas
+    #[cfg(debug_assertions)]
+    unsafe {
+        unsafe extern "system" fn veh(e: *mut windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+            unsafe {
+                if let Some(r) = e.as_ref().and_then(|e| e.ExceptionRecord.as_ref()) {
+                    let c = r.ExceptionCode.0 as u32;
+                    if c == 0xC000_0005 || c == 0xC000_0374 || c == 0xC000_0409 {
+                        use windows::Win32::System::LibraryLoader::*;
+                        let mut frames = [std::ptr::null_mut::<core::ffi::c_void>(); 40];
+                        let n = windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(0, &mut frames, None) as usize;
+                        let mut line = String::new();
+                        for f in &frames[..n] {
+                            let mut m = windows::Win32::Foundation::HMODULE::default();
+                            let _ = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, windows::core::PCWSTR(*f as *const u16), &mut m);
+                            let mut name = [0u16; 260];
+                            let k = GetModuleFileNameW(Some(m), &mut name) as usize;
+                            let full = String::from_utf16_lossy(&name[..k]);
+                            line += &format!(" <- {}+{:#x}", full.rsplit('\\').next().unwrap_or("?"), (*f as usize).wrapping_sub(m.0 as usize));
+                        }
+                        eprintln!("EXCEPTION {c:#x} MODULES{line}");
+                    }
+                }
+            }
+            0
+        }
+        windows::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(veh));
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_crash_log();
     let mut builder = tauri::Builder::default();
     // une seule copie de FlashRec : relancer l'appli ré-affiche la fenêtre existante
     // (sauf copie de test, en développement uniquement)
@@ -687,4 +749,36 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("impossible de lancer FlashRec");
+}
+
+/// Développement : affiche d'où vient une demande de mémoire démesurée avant que l'appli ne s'arrête.
+#[cfg(debug_assertions)]
+mod alloc_watch {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    struct Watch;
+    unsafe impl GlobalAlloc for Watch {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            if l.size() > 64 << 30 {
+                eprintln!("DEMANDE DEMESUREE {} octets\n{}", l.size(), std::backtrace::Backtrace::force_capture());
+            }
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            if l.size() > 64 << 30 {
+                eprintln!("DEMANDE DEMESUREE {} octets\n{}", l.size(), std::backtrace::Backtrace::force_capture());
+            }
+            unsafe { System.alloc_zeroed(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            unsafe { System.dealloc(p, l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            if n > 64 << 30 {
+                eprintln!("DEMANDE DEMESUREE {} octets\n{}", n, std::backtrace::Backtrace::force_capture());
+            }
+            unsafe { System.realloc(p, l, n) }
+        }
+    }
+    #[global_allocator]
+    static A: Watch = Watch;
 }

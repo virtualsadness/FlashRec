@@ -624,9 +624,26 @@ impl VideoEnc {
 impl Drop for VideoEnc {
     fn drop(&mut self) {
         unsafe {
+            // fermeture propre de l'encodeur de la carte : il travaille en arrière-plan (file de travail de
+            // Windows). Le libérer avec du travail en cours le faisait écrire dans de la mémoire déjà rendue,
+            // et FlashRec se fermait (changement de cible, fin d'export).
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            if let Some(ev) = self.events.clone() {
+                while ev.GetEvent(MF_EVENT_FLAG_NO_WAIT).is_ok() {}
+            }
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             if let Ok(s) = self.mft.cast::<IMFShutdown>() {
                 let _ = s.Shutdown();
+                // Shutdown rend la main avant que le travail en file soit fini : on attend qu'il le dise
+                for _ in 0..50 {
+                    if matches!(s.GetShutdownStatus(), Ok(MFSHUTDOWN_COMPLETED)) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            if let Some(ev) = self.events.take() {
+                while ev.GetEvent(MF_EVENT_FLAG_NO_WAIT).is_ok() {}
             }
         }
     }

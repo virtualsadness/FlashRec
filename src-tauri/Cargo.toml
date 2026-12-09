@@ -38,6 +38,8 @@ features = [
   "Win32_System_JobObjects",
   "Win32_System_Threading",
   "Win32_System_Diagnostics_Debug",
+  "Win32_System_Kernel",
+  "Win32_System_LibraryLoader",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_Graphics_Dwm",
@@ -69,5 +71,5 @@ features = [
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+panic = "unwind"   # une erreur dans un fil secondaire ne ferme plus toute l'appli
 strip = true

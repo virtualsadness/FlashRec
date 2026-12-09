@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+﻿import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { icon } from "./icons";
@@ -634,6 +634,46 @@ async function selftest() {
     setTimeout(() => (document.querySelector("#upd-pill") as HTMLElement)?.click(), 2500);
     setTimeout(() => { document.querySelector("#upd-pop")?.remove(); go("settings"); }, 6000);
     setTimeout(() => go("about"), 9000);
+    return;
+  }
+  if (mode === "actions") {
+    // auto-test : refait les actions qui fermaient l'appli (changer la cible, export Discord), en boucle
+    const log = (m: string) => invoke("selftest_log", { msg: m });
+    const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const src = await invoke<{ screens: { index: number }[]; apps: [string, string][] }>("capture_sources");
+    await log(`sources : ${src.screens.length} écrans, ${src.apps.length} applis`);
+    for (let i = 0; i < 14; i++) {
+      const only = await invoke<string>("selftest_mode_arg");   // "screen" : seulement l'écran
+      const app = only === "screen" ? undefined : src.apps[i % Math.max(1, src.apps.length)];
+      if (app) { await setCfg("capture_exe", app[0]); await setCfg("capture_mode", "app"); await log(`cible -> ${app[1]}`); }
+      await pause(i % 3 === 0 ? 150 : 1200);   // parfois très vite, comme un utilisateur qui fait défiler la liste
+      await setCfg("capture_exe", ""); await setCfg("monitor", 0); await setCfg("capture_mode", "screen");
+      await log("cible -> écran"); await pause(800);
+      await invoke("rec_sources");
+    }
+    // autres actions qui relancent ou touchent la capture
+    for (let i = 0; i < 3; i++) {
+      await invoke("toggle_pause"); await pause(300); await invoke("toggle_pause"); await log("pause / reprise");
+      await setCfg("fps", i % 2 ? 30 : 60); await setCfg("quality", i % 2 ? "balanced" : "high"); await log("i/s + qualité changées");
+      await pause(2500);
+      await invoke("save_clip"); await log("clip demandé");
+      await invoke("take_screenshot"); await log("capture demandée");
+      await pause(1500);
+    }
+    await setCfg("fps", 60); await setCfg("quality", "high");
+    const clips = await invoke<{ path: string }[]>("list_clips", { folder: null });
+    for (const c of clips.slice(0, 3)) {
+      const t = Date.now();
+      try {
+        const ed = await invoke<{ info: { duration: number; tracks: string[] } }>("editor_open", { path: c.path });
+        const settings = { preset: "discord", t_in: 0, t_out: ed.info.duration, volumes: ed.info.tracks.map(() => 1), target_mb: 10, height: null, fps: null, priority: "sharp", sharpen: false, codec: "h264", cq: 18 };
+        const plan = await invoke<Record<string, unknown>>("export_plan", { path: c.path, settings });
+        await log(`${c.path.split(/[\\/]/).pop()} ${ed.info.duration.toFixed(1)} s, ${ed.info.tracks.length} pistes, plan ${JSON.stringify(plan)}`);
+        const r = await invoke<[string, number]>("export_clip", { path: c.path, settings });
+        await log(`export discord OK ${(r[1] / 1e6).toFixed(2)} Mo en ${Date.now() - t} ms`);
+      } catch (e) { await log(`export discord erreur : ${e}`); }
+    }
+    await log("FIN actions");
     return;
   }
   if (mode === "bell") {
