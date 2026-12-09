@@ -1,5 +1,16 @@
 [
   {
+    "version": "2.0.1",
+    "date": "2026-12-09",
+    "title": "Connexion Discord et lecteur",
+    "items": [
+      "Connexion avec ton compte Discord (pseudo et avatar)",
+      "Un clic sur un clip l'ouvre dans un lecteur façon YouTube : grande vidéo, autres clips à droite, plein écran, ralenti",
+      "Toutes les pistes son (jeu, Discord, micro) jouées ensemble dans le lecteur",
+      "Onglets et boutons animés, nouveau bouton de connexion"
+    ]
+  },
+  {
     "version": "2.0.0",
     "date": "2026-12-09",
     "title": "Le nouveau FlashRec",

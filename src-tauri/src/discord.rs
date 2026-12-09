@@ -13,7 +13,7 @@ use crate::config::appdata_dir;
 
 /// Identifiant public de l'application Discord (Developer Portal → OAuth2 → Client ID).
 /// Peut aussi être donné par la clé « discord_client_id » des réglages.
-pub const CLIENT_ID: &str = "";
+pub const CLIENT_ID: &str = "1580206413399990413";
 pub const PORT: u16 = 53682;
 pub const REDIRECT: &str = "http://127.0.0.1:53682/callback";
 
