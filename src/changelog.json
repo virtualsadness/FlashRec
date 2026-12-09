@@ -1,5 +1,16 @@
 [
   {
+    "version": "2.1.3",
+    "date": "2026-12-09",
+    "title": "Notifications",
+    "items": [
+      "Cloche des notifications en haut à droite : mises à jour, clips, problèmes",
+      "Mises à jour signalées sans relancer FlashRec",
+      "Fonds d'écran sans contour ni titre, grille plus serrée",
+      "Flou à 0 : menus et panneaux transparents"
+    ]
+  },
+  {
     "version": "2.1.2",
     "date": "2026-12-09",
     "title": "Exports Discord plus nets",
