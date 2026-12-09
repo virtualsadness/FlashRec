@@ -1,5 +1,17 @@
 [
   {
+    "version": "2.1.0",
+    "date": "2026-12-09",
+    "title": "Plus besoin de FFmpeg",
+    "items": [
+      "Enregistrement par Windows et la carte graphique : plus léger en jeu, un seul fichier à installer",
+      "Montage et exports beaucoup plus rapides, sans programme externe",
+      "Captures d'écran instantanées",
+      "151 nouveaux fonds d'écran dans Personnaliser, page des fonds simplifiée",
+      "Menu replié : photo de profil centrée, menu de gauche en verre même sans fond"
+    ]
+  },
+  {
     "version": "2.0.2",
     "date": "2026-12-09",
     "title": "Langues et effet verre",

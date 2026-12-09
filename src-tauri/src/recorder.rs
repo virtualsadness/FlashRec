@@ -1,11 +1,9 @@
-//! Enregistreur « replay » : FFmpeg filme en continu (GPU) dans des segments de 2 s sur disque.
-//! Sur la touche, on assemble les N dernières secondes en MP4 (vidéo copiée : instantané, sans perte).
+//! Enregistreur « replay » 100 % Windows : capture de l'écran par Windows, encodage H.264 par la carte
+//! graphique, les dernières secondes gardées en mémoire. Sur la touche, MP4 écrit directement (sans perte).
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,19 +13,15 @@ use tauri::{AppHandle, Emitter};
 use crate::audio::ring::{CH, RATE};
 use crate::audio::{AppAudio, DeviceAudio};
 use crate::config::{Config, local_dir};
-use crate::ffmpeg;
+use crate::native::capture::{Capture, Gpu};
+use crate::native::venc::{Packet, VideoEnc};
+use crate::native::{aenc, image, mp4};
 use crate::wincapture::{find_window, friendly_name, window_alive};
-
-pub const SEG_TIME: f64 = 2.0;
-pub const BUFFER_SECONDS: f64 = 310.0;
 
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64()
 }
 
-pub fn buffer_dir() -> PathBuf {
-    local_dir().join("buffer2")
-}
 pub fn temp_dir() -> PathBuf {
     local_dir().join("temp2")
 }
@@ -47,44 +41,28 @@ struct St {
     running: bool,
     generation: u64,
     status: Status,
-    base: f64,
-    first_frame: Option<f64>,
     cur_hwnd: isize,
     enc_idx: usize,
     app_fail_until: f64,
 }
 
+type Thumb = (Vec<u8>, u32, u32);
+
 pub struct Recorder {
     app: AppHandle,
     cfg: Arc<Config>,
-    pub ffmpeg: Option<PathBuf>,
     st: Mutex<St>,
-    proc: Mutex<Option<Child>>,
-    log: Mutex<VecDeque<String>>,
     save_lock: Mutex<()>,
     apps: Mutex<Option<AppAudio>>,
     mic: Mutex<Option<DeviceAudio>>,
     master: Mutex<Option<DeviceAudio>>,
-}
-
-struct Seg {
-    name: String,
-    start: f64,
-    end: f64,
-}
-
-fn encoders(codec: &str) -> Vec<&'static str> {
-    if codec == "hevc" {
-        vec!["hevc_nvenc", "hevc_amf", "hevc_qsv", "libx265", "h264_nvenc", "libx264", "libopenh264"]
-    } else {
-        vec!["h264_nvenc", "h264_amf", "h264_qsv", "libx264", "libopenh264"]
-    }
-}
-
-/// Encodeurs réellement utilisables sur ce PC (testés une fois, puis mémorisés).
-fn usable_encoders(ff: &PathBuf, codec: &str) -> Vec<&'static str> {
-    let v: Vec<&'static str> = encoders(codec).into_iter().filter(|e| crate::editor::has_encoder(ff, e)).collect();
-    if v.is_empty() { vec!["libx264"] } else { v }
+    /// images encodées des dernières secondes
+    video: Mutex<VecDeque<Packet>>,
+    /// (largeur, hauteur, i/s) de la vidéo en cours
+    vinfo: Mutex<Option<(u32, u32, u32)>>,
+    /// SPS / PPS H.264 (en-têtes de la vidéo)
+    params: Mutex<(Vec<u8>, Vec<u8>)>,
+    thumb_req: Mutex<Option<mpsc::Sender<Thumb>>>,
 }
 
 /// Journal des problèmes d'enregistrement : %LOCALAPPDATA%\FlashRec\flashrec.log (gardé petit).
@@ -99,15 +77,6 @@ pub fn log_event(msg: &str) {
     }
 }
 
-/// L'encodeur lui-même a refusé de démarrer (et pas la capture d'écran) ?
-fn encoder_failed(log: &std::collections::VecDeque<String>) -> bool {
-    log.iter().any(|l| {
-        l.contains("Error while opening encoder") || l.contains("OpenEncodeSession") || l.contains("MFX session")
-            || l.contains("Could not open encoder") || l.contains("Cannot load") || l.contains("No capable devices found")
-            || l.contains("DLL amfrt64.dll failed")
-    })
-}
-
 pub fn quality_q(q: &str) -> u32 {
     match q {
         "balanced" => 23,
@@ -116,32 +85,37 @@ pub fn quality_q(q: &str) -> u32 {
     }
 }
 
+fn com_init() {
+    crate::audio::wasapi::co_init();
+    crate::native::venc::mf_start();
+}
+
 impl Recorder {
     pub fn new(app: AppHandle, cfg: Arc<Config>) -> Arc<Self> {
-        let ff = ffmpeg::find_ffmpeg(&cfg.get_str("ffmpeg_path"));
-        for d in [buffer_dir(), temp_dir(), thumbs_dir()] {
+        for d in [temp_dir(), thumbs_dir()] {
             let _ = std::fs::create_dir_all(d);
         }
+        // ancien tampon sur disque (versions avec FFmpeg)
+        let _ = std::fs::remove_dir_all(local_dir().join("buffer2"));
         Arc::new(Recorder {
             app,
             cfg,
-            ffmpeg: ff,
             st: Mutex::new(St {
                 running: false,
                 generation: 0,
                 status: Status { state: "paused".into(), msg: "En pause".into(), desc: String::new(), encoder: String::new() },
-                base: 0.0,
-                first_frame: None,
                 cur_hwnd: 0,
                 enc_idx: 0,
                 app_fail_until: 0.0,
             }),
-            proc: Mutex::new(None),
-            log: Mutex::new(VecDeque::new()),
             save_lock: Mutex::new(()),
             apps: Mutex::new(None),
             mic: Mutex::new(None),
             master: Mutex::new(None),
+            video: Mutex::new(VecDeque::new()),
+            vinfo: Mutex::new(None),
+            params: Mutex::new((Vec::new(), Vec::new())),
+            thumb_req: Mutex::new(None),
         })
     }
 
@@ -172,19 +146,19 @@ impl Recorder {
         let _ = self.app.emit("rec-status", s);
     }
 
+    fn alive(&self, generation: u64) -> bool {
+        let st = self.st.lock().unwrap();
+        st.running && st.generation == generation
+    }
+
     // ------------------------------------------------------------------ cycle
     pub fn start(self: &Arc<Self>) {
-        self.kill_proc();
         let generation = {
             let mut st = self.st.lock().unwrap();
             st.running = true;
             st.generation += 1;
             st.generation
         };
-        if self.ffmpeg.is_none() {
-            self.set_status("error", "FFmpeg introuvable : réinstalle FlashRec.");
-            return;
-        }
         self.set_status("starting", "Démarrage de l'enregistrement…");
         {
             let mut apps = self.apps.lock().unwrap();
@@ -194,7 +168,7 @@ impl Recorder {
         }
         self.apply_mic();
         let me = self.clone();
-        thread::spawn(move || me.run_video(generation));
+        thread::Builder::new().name("video".into()).spawn(move || me.run_video(generation)).ok();
     }
 
     pub fn stop(&self) {
@@ -203,16 +177,19 @@ impl Recorder {
             st.running = false;
             st.generation += 1;
         }
-        self.kill_proc();
         *self.apps.lock().unwrap() = None;
         *self.mic.lock().unwrap() = None;
         *self.master.lock().unwrap() = None;
+        self.video.lock().unwrap().clear();
         self.set_status("paused", "En pause");
     }
 
-    /// La mémoire audio ne garde que la durée choisie (+ marge) ; la vidéo, elle, est sur disque.
+    /// Ce qu'on garde en mémoire : la durée choisie + une marge.
     fn audio_seconds(&self) -> f64 {
         self.cfg.get_u64("save_seconds") as f64 + 25.0
+    }
+    fn video_seconds(&self) -> f64 {
+        self.cfg.get_u64("save_seconds") as f64 + 6.0
     }
 
     pub fn set_audio_seconds(&self) {
@@ -242,25 +219,6 @@ impl Recorder {
         self.apps.lock().unwrap().as_ref().map(|a| a.active_names()).unwrap_or_default()
     }
 
-    fn kill_proc(&self) {
-        let child = self.proc.lock().unwrap().take();
-        if let Some(mut c) = child {
-            if let Some(si) = c.stdin.as_mut() {
-                let _ = si.write_all(b"q");
-                let _ = si.flush();
-            }
-            let t = Instant::now();
-            while t.elapsed() < Duration::from_secs(3) {
-                if let Ok(Some(_)) = c.try_wait() {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-
     fn pick_source(&self) {
         let mode = self.cfg.get_str("capture_mode");
         let exe = self.cfg.get_str("capture_exe");
@@ -279,221 +237,150 @@ impl Recorder {
         }
     }
 
-    fn video_args(&self, encoder: &str, hwnd: isize, base: f64) -> Vec<String> {
-        let fps = self.cfg.get_u64("fps").max(1);
-        let q = quality_q(&self.cfg.get_str("quality"));
-        let base_us = (base * 1e6) as i64;
-        let grab = if hwnd != 0 {
-            format!("gfxcapture=hwnd={hwnd}:max_framerate={fps}:width=-2:height=-2:resize_mode=scale_aspect:capture_cursor=1")
-        } else {
-            format!("ddagrab=output_idx={}:framerate={fps}:draw_mouse=1", self.cfg.get_u64("monitor"))
-        };
-        let src = format!("{grab},settb=1/90000,setpts=(RTCTIME-{base_us})/(TB*1000000),fps={fps}");
-        let gpu_direct = encoder.ends_with("_nvenc") || encoder.ends_with("_amf");
-        let vf = if gpu_direct {
-            format!("{src},showinfo[v]")
-        } else {
-            format!("{src},hwdownload,format=bgra,showinfo,format={}[v]", if encoder.ends_with("_qsv") { "nv12" } else { "yuv420p" })
-        };
-        let g = fps.to_string();
-        let qs = q.to_string();
-        let enc: Vec<String> = match encoder {
-            e if e.ends_with("_nvenc") => vec!["-c:v", e, "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", &qs, "-b:v", "0",
-                "-bf", "0", "-spatial-aq", "1", "-g", &g],
-            e if e.ends_with("_amf") => vec!["-c:v", e, "-quality", "balanced", "-rc", "cqp", "-qp_i", &qs, "-qp_p", &qs, "-g", &g],
-            e if e.ends_with("_qsv") => vec!["-c:v", e, "-global_quality", &qs, "-g", &g],
-            "libopenh264" => vec!["-c:v", "libopenh264", "-b:v", "14M", "-g", &g],
-            e => vec!["-c:v", e, "-preset", "veryfast", "-crf", &qs, "-bf", "0", "-g", &g],
-        }
-        .into_iter()
-        .map(String::from)
-        .collect();
-        let n_list = (BUFFER_SECONDS / SEG_TIME).ceil() as u32 + 3;
-        let bd = buffer_dir();
-        let mut a: Vec<String> = ["-hide_banner", "-nostats", "-loglevel", "info", "-y", "-filter_complex"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        a.push(vf);
-        a.extend(["-map", "[v]", "-fps_mode", "passthrough"].map(String::from));
-        a.extend(enc);
-        a.extend([
-            "-f".into(), "segment".into(), "-segment_time".into(), SEG_TIME.to_string(), "-segment_wrap".into(),
-            (n_list + 12).to_string(), "-segment_list".into(), bd.join("list.csv").to_string_lossy().into(),
-            "-segment_list_type".into(), "csv".into(), "-segment_list_size".into(), n_list.to_string(),
-            bd.join("seg%04d.ts").to_string_lossy().into(),
-        ]);
-        a
-    }
-
     fn run_video(self: Arc<Self>, generation: u64) {
-        let ff = self.ffmpeg.clone().unwrap();
+        com_init();
         let mut fails = 0u32;
-        loop {
-            {
-                let st = self.st.lock().unwrap();
-                if !st.running || st.generation != generation {
-                    return;
-                }
-            }
-            if let Ok(rd) = std::fs::read_dir(buffer_dir()) {
-                for e in rd.flatten() {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
+        while self.alive(generation) {
             self.pick_source();
-            let base = now();
-            let (hwnd, enc) = {
-                let mut st = self.st.lock().unwrap();
-                st.base = base;
-                st.first_frame = None;
-                let list = usable_encoders(&ff, &self.cfg.get_str("codec"));
-                if st.enc_idx >= list.len() {
-                    st.enc_idx = 0;
-                }
-                st.status.encoder = list[st.enc_idx].to_string();
-                (st.cur_hwnd, list[st.enc_idx])
-            };
-            self.log.lock().unwrap().clear();
-            let spawned = ffmpeg::command(&ff)
-                .args(self.video_args(enc, hwnd, base))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn();
-            let mut child = match spawned {
-                Ok(c) => c,
-                Err(e) => {
-                    // on ne s'arrête jamais : nouvel essai dans quelques secondes
-                    log_event(&format!("FFmpeg ne démarre pas : {e}"));
-                    self.set_status("error", &format!("FFmpeg ne démarre pas : {e}"));
-                    thread::sleep(Duration::from_secs(3));
-                    continue;
-                }
-            };
-            ffmpeg::tie_to_app(&child);
-            let stderr = child.stderr.take().unwrap();
-            *self.proc.lock().unwrap() = Some(child);
-
-            // lecture de la sortie de FFmpeg : 1re image = l'enregistrement tourne vraiment
-            let me = self.clone();
-            let reader = thread::spawn(move || {
-                let re = regex::Regex::new(r"pts_time:([\d.]+)").unwrap();
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    let first = me.st.lock().unwrap().first_frame.is_none();
-                    if line.contains("pts_time:") {
-                        if first {
-                            if let Some(c) = re.captures(&line) {
-                                me.st.lock().unwrap().first_frame = c[1].parse().ok();
-                                me.set_status("rec", "Enregistrement en continu");
-                            }
-                        }
-                    } else if !line.contains("showinfo") && !line.trim().is_empty() {
-                        let mut l = me.log.lock().unwrap();
-                        l.push_back(line.trim().to_string());
-                        if l.len() > 40 {
-                            l.pop_front();
-                        }
-                    }
-                }
-            });
-
+            let hwnd = self.st.lock().unwrap().cur_hwnd;
             let started = Instant::now();
-            let mut switch = false;
-            let mut last_check = Instant::now();
-            loop {
-                thread::sleep(Duration::from_millis(100));
-                let mut guard = self.proc.lock().unwrap();
-                let Some(c) = guard.as_mut() else {
-                    return; // arrêté par stop()
-                };
-                if let Ok(Some(_)) = c.try_wait() {
-                    guard.take();
-                    break;
-                }
-                // mode « une appli » : on bascule quand la fenêtre apparaît ou disparaît
-                if last_check.elapsed() >= Duration::from_millis(2500) {
-                    last_check = Instant::now();
-                    let exe = self.cfg.get_str("capture_exe");
-                    let app_mode = self.cfg.get_str("capture_mode") == "app" && !exe.is_empty();
-                    let fail_until = self.st.lock().unwrap().app_fail_until;
-                    let need = if !app_mode {
-                        hwnd != 0
-                    } else if hwnd != 0 {
-                        !window_alive(hwnd)
-                    } else {
-                        now() >= fail_until && find_window(&exe) != 0
-                    };
-                    if need {
-                        switch = true;
-                        if let Some(si) = c.stdin.as_mut() {
-                            let _ = si.write_all(b"q");
-                            let _ = si.flush();
-                        }
+            let r = self.session(generation, hwnd);
+            *self.vinfo.lock().unwrap() = None;
+            if !self.alive(generation) {
+                return;
+            }
+            match r {
+                Ok(()) => fails = 0, // on change de source (fenêtre apparue / fermée)
+                Err(e) => {
+                    if hwnd != 0 && started.elapsed() < Duration::from_secs(8) {
+                        self.st.lock().unwrap().app_fail_until = now() + 30.0;
                     }
+                    if started.elapsed() > Duration::from_secs(30) {
+                        fails = 0;
+                    }
+                    fails += 1;
+                    log_event(&format!("capture arrêtée (essai {fails}) : {e}"));
+                    self.set_status("error", &format!("Capture interrompue, relance… {}", e.chars().take(120).collect::<String>()));
+                    thread::sleep(Duration::from_secs(fails.min(5) as u64));
                 }
             }
-            let _ = reader.join();
-            {
-                let st = self.st.lock().unwrap();
-                if !st.running || st.generation != generation {
-                    return;
-                }
-            }
-            if switch {
-                fails = 0;
-                continue;
-            }
-            let got_frames = self.st.lock().unwrap().first_frame.is_some();
-            if hwnd != 0 && started.elapsed() < Duration::from_secs(8) {
-                self.st.lock().unwrap().app_fail_until = now() + 30.0;
-            } else if !got_frames && encoder_failed(&self.log.lock().unwrap()) {
-                self.st.lock().unwrap().enc_idx += 1; // l'encodeur refuse de démarrer : on essaie le suivant
-            }
-            if got_frames && started.elapsed() > Duration::from_secs(30) {
-                fails = 0; // ça tournait bien : simple coupure, on relance tout de suite
-            }
-            fails += 1;
-            {
-                let l = self.log.lock().unwrap();
-                let tail: Vec<&String> = l.iter().rev().take(4).collect();
-                log_event(&format!("capture arrêtée (encodeur {enc}, essai {fails}) : {}", tail.iter().rev().map(|s| s.as_str()).collect::<Vec<_>>().join(" | ")));
-            }
-            let err = self
-                .log
-                .lock()
-                .unwrap()
-                .iter()
-                .rev()
-                .find(|l| l.contains("rror") || l.contains("ailed"))
-                .cloned()
-                .unwrap_or_default();
-            self.set_status("error", &format!("Capture interrompue, relance… {}", err.chars().take(120).collect::<String>()));
-            thread::sleep(Duration::from_secs(fails.min(5) as u64));
         }
     }
 
-    // ------------------------------------------------------------------ tampon
-    fn segments(&self) -> Vec<Seg> {
-        let bd = buffer_dir();
-        let txt = std::fs::read_to_string(bd.join("list.csv")).unwrap_or_default();
-        txt.lines()
-            .filter_map(|l| {
-                let p: Vec<&str> = l.trim().split(',').collect();
-                if p.len() >= 3 {
-                    Some(Seg { name: p[0].into(), start: p[1].parse().ok()?, end: p[2].parse().ok()? })
-                } else {
-                    None
+    /// Une séance de capture sur une source. Ok = il faut changer de source.
+    fn session(&self, generation: u64, hwnd: isize) -> Result<(), String> {
+        let gpu = Gpu::new().map_err(|e| format!("carte graphique : {e}"))?;
+        let mut cap = Capture::new(&gpu, hwnd, self.cfg.get_u64("monitor") as usize, true).map_err(|e| format!("capture : {e}"))?;
+        if !cap.first(3000).map_err(|e| e.to_string())? {
+            return Err("Windows n'envoie aucune image".into());
+        }
+        let fps = (self.cfg.get_u64("fps") as u32).clamp(10, 144);
+        let skip = self.st.lock().unwrap().enc_idx;
+        let mut enc = VideoEnc::new(&gpu, cap.w, cap.h, fps, &self.cfg.get_str("quality"), skip).map_err(|e| format!("encodeur : {e}"))?;
+        {
+            let mut st = self.st.lock().unwrap();
+            st.status.encoder = if enc.hw { enc.name.clone() } else { format!("{} (logiciel)", enc.name) };
+        }
+        log_event(&format!("enregistrement : {} · {}x{} {} i/s", enc.name, enc.w, enc.h, enc.fps));
+        self.video.lock().unwrap().clear();
+        *self.vinfo.lock().unwrap() = Some((enc.w, enc.h, enc.fps));
+        let period = 1.0 / enc.fps as f64;
+        let started = Instant::now();
+        let mut got = false;
+        let mut next = now();
+        // images posées sur une grille régulière (1/i/s) : vidéo fluide, horodatage toujours croissant
+        let t0 = next;
+        let mut last_slot = -1i64;
+        let mut out: Vec<Packet> = Vec::new();
+        let mut last_check = Instant::now();
+        loop {
+            if !self.alive(generation) {
+                return Ok(());
+            }
+            let n = now();
+            if next > n {
+                thread::sleep(Duration::from_secs_f64(next - n));
+            }
+            let t = now();
+            next += period;
+            if next < t - period {
+                next = t + period; // trop de retard : on repart de maintenant
+            }
+            cap.grab().map_err(|e| format!("capture : {e}"))?;
+            let tex = cap.tex.clone().unwrap();
+            let slot = (((t - t0) * enc.fps as f64).round() as i64).max(last_slot + 1);
+            last_slot = slot;
+            let tq = t0 + slot as f64 / enc.fps as f64;
+            if let Err(e) = enc.encode(&tex, cap.w, cap.h, tq, &mut out) {
+                if !got {
+                    self.st.lock().unwrap().enc_idx += 1; // cet encodeur ne marche pas : le suivant
                 }
-            })
-            .filter(|s| bd.join(&s.name).exists())
-            .collect()
+                return Err(format!("encodeur {} : {e}", enc.name));
+            }
+            if !out.is_empty() {
+                if !got {
+                    got = true;
+                    self.set_status("rec", "Enregistrement en continu");
+                }
+                self.push(&mut out);
+            } else if !got && started.elapsed() > Duration::from_secs(4) {
+                self.st.lock().unwrap().enc_idx += 1;
+                return Err(format!("l'encodeur {} ne répond pas", enc.name));
+            }
+            if let Some(tx) = self.thumb_req.lock().unwrap().take() {
+                if let Ok(px) = gpu.read_bgra(&tex) {
+                    let _ = tx.send(px);
+                }
+            }
+            // mode « une appli » : on bascule quand la fenêtre apparaît ou disparaît
+            if last_check.elapsed() >= Duration::from_millis(2500) {
+                last_check = Instant::now();
+                let exe = self.cfg.get_str("capture_exe");
+                let app_mode = self.cfg.get_str("capture_mode") == "app" && !exe.is_empty();
+                let fail_until = self.st.lock().unwrap().app_fail_until;
+                let need = if !app_mode {
+                    hwnd != 0
+                } else if hwnd != 0 {
+                    !window_alive(hwnd)
+                } else {
+                    now() >= fail_until && find_window(&exe) != 0
+                };
+                if need {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn push(&self, out: &mut Vec<Packet>) {
+        let keep = self.video_seconds();
+        let mut v = self.video.lock().unwrap();
+        for p in out.drain(..) {
+            if p.key {
+                let (mut sps, mut pps) = (None, None);
+                for n in mp4::nals(&p.data) {
+                    match n[0] & 0x1f {
+                        7 => sps = Some(n.to_vec()),
+                        8 => pps = Some(n.to_vec()),
+                        _ => {}
+                    }
+                }
+                if let (Some(s), Some(q)) = (sps, pps) {
+                    *self.params.lock().unwrap() = (s, q);
+                }
+            }
+            v.push_back(p);
+        }
+        let newest = v.back().map(|p| p.t).unwrap_or(0.0);
+        while v.front().map(|p| p.t < newest - keep).unwrap_or(false) {
+            v.pop_front();
+        }
     }
 
     pub fn buffered_seconds(&self) -> f64 {
-        let s = self.segments();
-        match (s.first(), s.last()) {
-            (Some(a), Some(b)) => b.end - a.start,
+        let v = self.video.lock().unwrap();
+        match (v.front(), v.back()) {
+            (Some(a), Some(b)) => b.t - a.t,
             _ => 0.0,
         }
     }
@@ -505,12 +392,14 @@ impl Recorder {
             let Ok(_g) = me.save_lock.try_lock() else {
                 return; // une sauvegarde est déjà en cours
             };
+            com_init();
             let _ = me.app.emit("clip-saving", ());
             match me.do_save(seconds) {
                 Ok((path, dur)) => {
                     let _ = me.app.emit("clip-saved", serde_json::json!({ "path": path, "duration": dur }));
                 }
                 Err(e) => {
+                    log_event(&format!("sauvegarde impossible : {e}"));
                     let _ = me.app.emit("clip-failed", e);
                 }
             }
@@ -518,43 +407,31 @@ impl Recorder {
     }
 
     fn do_save(&self, seconds: f64) -> Result<(String, f64), String> {
-        let ff = self.ffmpeg.clone().ok_or("FFmpeg introuvable")?;
-        let (state, base, first, encoder) = {
-            let st = self.st.lock().unwrap();
-            (st.status.state.clone(), st.base, st.first_frame, st.status.encoder.clone())
-        };
-        let first = match (state.as_str(), first) {
-            ("rec", Some(f)) => f,
-            _ => return Err("L'enregistrement n'est pas actif.".into()),
-        };
-        let rel = now() - base;
-        let deadline = Instant::now() + Duration::from_secs_f64(SEG_TIME * 2.0 + 2.0);
-        let mut segs = self.segments();
-        while segs.last().map(|s| s.end < rel - 0.05).unwrap_or(true) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(100)); // on attend que le segment en cours soit fermé
-            segs = self.segments();
+        if self.st.lock().unwrap().status.state != "rec" {
+            return Err("L'enregistrement n'est pas actif.".into());
         }
-        let segs: Vec<Seg> = segs.into_iter().filter(|s| s.end > rel - seconds).collect();
-        if segs.is_empty() {
-            return Err("Tampon vide : attends quelques secondes après le démarrage.".into());
-        }
-        let v0 = segs[0].start.max(first);
-        let v1 = segs.last().unwrap().end;
-        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-        let tmp = temp_dir().join(format!("save_{stamp}"));
-        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-        let lst = tmp.join("list.txt");
-        let bd = buffer_dir();
-        let body: String = segs
-            .iter()
-            .map(|s| format!("file '{}'\n", bd.join(&s.name).to_string_lossy().replace('\\', "/")))
-            .collect();
-        std::fs::write(&lst, body).map_err(|e| e.to_string())?;
-
-        let clips = self.cfg.clips_dir();
-        let out = clips.join(format!("Clip_{stamp}.mp4"));
+        let (w, h, fps) = self.vinfo.lock().unwrap().ok_or("L'enregistrement n'est pas actif.")?;
+        // vignette : l'image affichée en ce moment
+        let (tx, rx) = mpsc::channel::<Thumb>();
+        *self.thumb_req.lock().unwrap() = Some(tx);
+        thread::sleep(Duration::from_millis(120)); // les toutes dernières images sortent de l'encodeur
+        let packets: Vec<(f64, Vec<u8>, bool)> = {
+            let v = self.video.lock().unwrap();
+            let Some(last) = v.back() else { return Err("Tampon vide : attends quelques secondes après le démarrage.".into()) };
+            let from = last.t - seconds;
+            // on part de l'image clé juste avant le début voulu
+            let start = v.iter().rposition(|p| p.key && p.t <= from).or_else(|| v.iter().position(|p| p.key));
+            let Some(start) = start else { return Err("Tampon vide : attends quelques secondes après le démarrage.".into()) };
+            v.iter().skip(start).map(|p| (p.t, p.data.clone(), p.key)).collect()
+        };
+        let v0 = packets[0].0;
+        let v1 = packets.last().unwrap().0 + 1.0 / fps as f64;
         let dur = v1 - v0;
-        let (w0, w1) = (base + v0, base + v1);
+
+        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+        let clips = self.cfg.clips_dir();
+        let _ = std::fs::create_dir_all(&clips);
+        let out = clips.join(format!("Clip_{stamp}.mp4"));
 
         // une piste par appli entendue, puis le micro
         let support = self.apps.lock().unwrap().as_ref().map(|a| a.supported.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(true);
@@ -564,47 +441,34 @@ impl Recorder {
                 *m = Some(DeviceAudio::start(self.audio_seconds(), false));
             }
         }
-        let mut tracks: Vec<(String, Vec<i16>)> =
-            self.apps.lock().unwrap().as_ref().map(|a| a.collect(w0, w1)).unwrap_or_default();
+        let mut tracks: Vec<(String, Vec<i16>)> = self.apps.lock().unwrap().as_ref().map(|a| a.collect(v0, v1)).unwrap_or_default();
         if let Some(m) = self.master.lock().unwrap().as_ref() {
-            tracks.push(("Son du PC".into(), m.ring.get(w0, w1)));
+            tracks.push(("Son du PC".into(), m.ring.get(v0, v1)));
         }
         if tracks.is_empty() {
             // rien n'a fait de bruit : une piste silencieuse pour garder un fichier standard
-            tracks.push(("Son du PC".into(), vec![0i16; ((w1 - w0) * RATE as f64) as usize * CH]));
+            tracks.push(("Son du PC".into(), vec![0i16; ((v1 - v0) * RATE as f64) as usize * CH]));
         }
         if let Some(m) = self.mic.lock().unwrap().as_ref() {
-            tracks.push(("Micro".into(), m.ring.get(w0, w1)));
+            tracks.push(("Micro".into(), m.ring.get(v0, v1)));
         }
-        let hevc = encoder.starts_with("hevc") || encoder == "libx265";
-        let mut args: Vec<String> = ["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i"].map(String::from).to_vec();
-        args.push(lst.to_string_lossy().into());
-        let mut maps: Vec<String> = vec!["-map".into(), "0:v".into()];
-        let mut meta: Vec<String> = Vec::new();
-        for (i, (title, pcm)) in tracks.iter().enumerate() {
-            let raw = tmp.join(format!("a{i}.raw"));
-            let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
-            std::fs::write(&raw, bytes).map_err(|e| e.to_string())?;
-            args.extend(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i"].map(String::from));
-            args.push(raw.to_string_lossy().into());
-            maps.extend(["-map".to_string(), format!("{}:a", i + 1)]);
-            meta.extend([format!("-metadata:s:a:{i}"), format!("title={title}")]);
+        let mut audio = Vec::new();
+        for (title, pcm) in &tracks {
+            let frames = aenc::encode(pcm).map_err(|e| format!("son ({title}) : {e}"))?;
+            audio.push(mp4::Audio { title: title.clone(), frames, kbps: 192 });
         }
-        args.extend(maps);
-        args.extend(["-c:v", "copy", "-tag:v", if hevc { "hvc1" } else { "avc1" }, "-c:a", "aac", "-b:a", "256k"].map(String::from));
-        args.extend(meta);
-        args.extend(["-movflags".to_string(), "+faststart".to_string(), out.to_string_lossy().into()]);
-        let r = ffmpeg::run(&ff, &args).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_dir_all(&tmp);
-        if !r.status.success() || !out.exists() {
-            let e = String::from_utf8_lossy(&r.stderr);
-            return Err(format!("FFmpeg : {}", e.lines().last().unwrap_or("échec inconnu")));
+        let params = self.params.lock().unwrap().clone();
+        let refs: Vec<(f64, &[u8])> = packets.iter().map(|p| (p.0, p.1.as_slice())).collect();
+        let video = mp4::Video::from_packets(w, h, fps, &refs, (&params.0, &params.1));
+        mp4::write(&out, &video, &audio).map_err(|e| format!("écriture du clip : {e}"))?;
+
+        if let Ok((px, tw, th)) = rx.recv_timeout(Duration::from_millis(1500)) {
+            let _ = image::save(&thumbs_dir().join(format!("Clip_{stamp}.jpg")), &px, tw, th, Some(544));
         }
-        let d = ffmpeg::duration(&ff, &out).unwrap_or(dur);
-        ffmpeg::thumbnail(&ff, &out, &thumbs_dir().join(format!("Clip_{stamp}.jpg")), (d / 2.0).min(1.0));
+        *self.thumb_req.lock().unwrap() = None;
         let names: Vec<String> = tracks.iter().map(|t| t.0.clone()).collect();
-        clip_index_set(&out, d, &names);
-        Ok((out.to_string_lossy().into_owned(), d))
+        clip_index_set(&out, dur, &names);
+        Ok((out.to_string_lossy().into_owned(), dur))
     }
 }
 

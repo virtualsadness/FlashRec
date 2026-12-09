@@ -10,7 +10,6 @@ use windows::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FO
 use windows::core::PCWSTR;
 
 use crate::config::local_dir;
-use crate::ffmpeg;
 use crate::recorder::thumbs_dir;
 
 pub const RESERVED: &[&str] = &["exports", "captures"];
@@ -121,13 +120,13 @@ pub fn list_folders(root: &Path) -> Vec<FolderInfo> {
 }
 
 /// Miniature + durée d'un clip (calculées si besoin). Renvoie le chemin de la miniature.
-pub fn ensure_thumb(ff: &PathBuf, p: &Path, root: &Path) -> (String, f64) {
+pub fn ensure_thumb(p: &Path, root: &Path) -> (String, f64) {
     let th = thumb_file(p, root);
     let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
     let mut idx = index();
     let mut dur = idx.get(&name).and_then(|v| v.get("duration")).and_then(|v| v.as_f64()).unwrap_or(0.0);
     if dur <= 0.0 {
-        dur = ffmpeg::duration(ff, p).unwrap_or(0.0);
+        dur = crate::native::reader::probe(p).map(|i| i.duration).unwrap_or(0.0);
         let e = idx.entry(name).or_insert_with(|| serde_json::json!({ "apps": [], "tracks": [] }));
         if let Some(o) = e.as_object_mut() {
             o.insert("duration".into(), dur.into());
@@ -135,7 +134,7 @@ pub fn ensure_thumb(ff: &PathBuf, p: &Path, root: &Path) -> (String, f64) {
         save_index(&idx);
     }
     if !th.exists() {
-        ffmpeg::thumbnail(ff, p, &th, (dur / 2.0).min(1.0));
+        crate::editor::thumbnail(p, &th, (dur / 2.0).min(1.0));
     }
     (if th.exists() { th.to_string_lossy().into() } else { String::new() }, dur)
 }

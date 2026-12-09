@@ -11,7 +11,7 @@ import { initEditor, openEditor, closeEditor, editorOpen } from "./editor";
 import { initAccount, settingsCardsHtml, aboutPageHtml } from "./account";
 import { capturesPageHtml, initCaptures, refreshCaptures } from "./captures";
 import { watchPageHtml, initViewer, openViewer, stopViewer } from "./viewer";
-import { persoPageHtml, initPerso, isVideo, bgUrl, bgName } from "./personalize";
+import { persoPageHtml, initPerso, isVideo, bgUrl, bgName, validBg } from "./personalize";
 import { setLang, currentLang, LANGS } from "./i18n";
 
 type Cfg = Record<string, any>;
@@ -294,9 +294,6 @@ function buildPages() {
           <option value="120">120 images/s</option><option value="144">144 images/s</option></select></div>
         <div class="row"><label>Ce qui est filmé</label><select id="source"
           title="Tout un écran, ou une seule application (le reste de l'écran n'est pas filmé). Si l'appli est fermée, FlashRec filme l'écran en attendant et bascule dès qu'elle s'ouvre."></select></div>
-        <div class="row"><label>Format vidéo</label><select id="codec">
-          <option value="h264">H.264 (se lit partout, conseillé)</option>
-          <option value="hevc">HEVC (plus léger, pas lisible partout)</option></select></div>
         <div class="row"><label>Micro</label><label class="switch"><input type="checkbox" data-cfg="record_mic"><span class="track"></span>
           <span>Enregistrer mon micro (piste séparée, supprimable au montage)</span></label></div>
       </div>
@@ -341,7 +338,7 @@ function buildPages() {
     </div>`;
 
   // enregistrement
-  for (const id of ["quality", "fps", "codec"]) {
+  for (const id of ["quality", "fps"]) {
     const el = $<HTMLSelectElement>("#" + id);
     el.value = String(cfg[id]);
     el.onchange = () => setCfg(id, id === "fps" ? Number(el.value) : el.value).then(() => toast("Enregistrement relancé avec le nouveau réglage"));
@@ -519,6 +516,7 @@ function openRecMenu(anchor?: HTMLElement) {
 // ------------------------------------------------------------------ démarrage
 window.addEventListener("DOMContentLoaded", async () => {
   cfg = await invoke<Cfg>("get_config");
+  if (!validBg(cfg.bg_image ?? "")) setCfg("bg_image", "");   // ancien fond fourni qui n'existe plus
   fx.enabled = !!cfg.particles;
   applyTheme(cfg.theme);
   buildNav();
@@ -580,7 +578,7 @@ async function selftest() {
   if (mode === "fullscreen") return selftestFs();
   if (mode === "i18n") {
     const arg = await invoke<string>("selftest_mode_arg");   // "en"
-    await setCfg("bg_image", "builtin:galaxie"); await setCfg("bg_dim", 30); await setCfg("bg_blur", 0);
+    await setCfg("bg_image", "builtin:w019"); await setCfg("bg_dim", 30); await setCfg("bg_blur", 0);
     applyTheme(cfg.theme); applyBackground();
     setLang(arg || "en");
     const { showBanner } = await import("./account");

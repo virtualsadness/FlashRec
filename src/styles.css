@@ -869,3 +869,6 @@ body:not(.has-bg) #sidebar {
   border-right-color: rgba(255, 255, 255, .07);
 }
 body.light:not(.has-bg) #sidebar { background: rgba(255, 255, 255, .5); border-right-color: rgba(0, 0, 0, .06); }
+
+/* fonds fournis : pas de catégorie sous le nom */
+.pz-cat:empty { display: none; }

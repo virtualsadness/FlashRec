@@ -31,6 +31,7 @@ const WORDS: Record<string, W> = {
 const LOCALE: Record<string, string> = { zh: "zh-CN", en: "en-US", ko: "ko-KR", ru: "ru-RU", ja: "ja-JP", de: "de-DE", tw: "zh-TW", tr: "tr-TR", fr: "fr-FR" };
 const SCREEN: Record<string, [string, string]> = { zh: ["屏幕", "主屏幕"], en: ["Screen", "primary"], ko: ["화면", "기본"], ru: ["Экран", "основной"],
   ja: ["画面", "メイン"], de: ["Bildschirm", "Hauptbildschirm"], tw: ["螢幕", "主螢幕"], tr: ["Ekran", "birincil"] };
+const FOND: Record<string, string> = { zh: "壁纸", en: "Wallpaper", ko: "배경화면", ru: "Обои", ja: "壁紙", de: "Hintergrund", tw: "桌布", tr: "Duvar kağıdı" };
 const MOIS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
 
 function one(s: string): string | null {
@@ -39,6 +40,7 @@ function one(s: string): string | null {
   const w = WORDS[lang];
   let m: RegExpMatchArray | null;
   if (s === "à l'instant") return w.now;
+  if ((m = s.match(/^Fond (\d+)$/))) return `${FOND[lang]} ${m[1]}`;
   if (s === "Glisse un clip ici pour l'y copier") return w.drop;
   if ((m = s.match(/^il y a (\d+) min$/))) return w.ago(m[1]);
   if ((m = s.match(/^Écran (\d+)$/))) return `${SCREEN[lang][0]} ${m[1]}`;

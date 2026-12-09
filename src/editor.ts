@@ -694,8 +694,6 @@ class Editor {
         <option value="1440">1440p</option><option value="1080">1080p</option><option value="900">900p</option><option value="720">720p</option>
         <option value="540">540p</option><option value="480">480p</option></select></div>
       <div class="row"><label>Images/s</label><select id="cx-fps"><option value="">Source</option><option value="60">60</option><option value="30">30</option></select></div>
-      <div class="row"><label>Codec (poids libre)</label><select id="cx-codec"><option value="h264">H.264 (compatible partout)</option>
-        <option value="hevc">HEVC (plus léger)</option><option value="av1">AV1 (le plus léger, récent)</option></select></div>
       <div class="row"><label>Qualité (poids libre)</label><input type="range" id="cx-cq" min="10" max="32" value="18" style="flex:1"><span id="cx-cql" class="small" style="width:120px"></span></div>
       <label class="switch" style="margin:8px 0"><input type="checkbox" id="cx-sharp" ${ctx.cfg().sharpen ? "checked" : ""}><span class="track"></span><span>Améliorer la netteté</span></label>
       <div class="small" style="margin-top:6px">Avec un poids maximum, la résolution « Auto » garde l'image la plus lisible possible.
@@ -710,7 +708,7 @@ class Editor {
     m.querySelectorAll<HTMLElement>(".preset").forEach((b) => (b.onclick = () => (q<HTMLInputElement>("#cx-mb").value = b.dataset.mb!)));
     const vals = () => ({
       mb: Number(q<HTMLInputElement>("#cx-mb").value) || 0, res: q<HTMLSelectElement>("#cx-res").value, fps: q<HTMLSelectElement>("#cx-fps").value,
-      codec: q<HTMLSelectElement>("#cx-codec").value, cq: Number(cq.value), sharp: q<HTMLInputElement>("#cx-sharp").checked,
+      codec: "h264", cq: Number(cq.value), sharp: q<HTMLInputElement>("#cx-sharp").checked,
     });
     let v = vals();
     m.addEventListener("input", () => (v = vals()));

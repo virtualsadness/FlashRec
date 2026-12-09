@@ -39,7 +39,7 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut c = std::process::Command::new("reg");
-    c.creation_flags(crate::ffmpeg::CREATE_NO_WINDOW);
+    c.creation_flags(0x0800_0000); // sans fenêtre de console
     if on {
         c.args(["add", RUN_KEY, "/v", "FlashRec", "/t", "REG_SZ", "/f", "/d", &format!("\"{}\" --background", exe.display())]);
     } else {

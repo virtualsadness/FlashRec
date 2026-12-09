@@ -13,22 +13,12 @@ interface Ctx {
   applyTheme: (name: string) => void;
 }
 
-/** Fonds fournis avec FlashRec (dessins originaux, dans public/wallpapers). */
-export const BUILTIN: { id: string; name: string; cat: string; video?: boolean }[] = [
-  { id: "nebuleuse", name: "Nébuleuse", cat: "Animés", video: true },
-  { id: "aurore-animee", name: "Aurore boréale", cat: "Animés", video: true },
-  { id: "synthwave", name: "Rétro néon", cat: "Néon" },
-  { id: "vagues", name: "Vagues lumineuses", cat: "Néon" },
-  { id: "lignes-rouges", name: "Lignes rouges", cat: "Abstrait" },
-  { id: "bokeh", name: "Lumières floues", cat: "Abstrait" },
-  { id: "galaxie", name: "Galaxie", cat: "Espace" },
-  { id: "aurore", name: "Nuit polaire", cat: "Nature" },
-  { id: "montagnes", name: "Crépuscule", cat: "Nature" },
-  { id: "ocean", name: "Océan profond", cat: "Nature" },
-  { id: "sakura", name: "Pétales", cat: "Nature" },
-  { id: "ville", name: "Ville la nuit", cat: "Ville" },
-];
-const CATS = ["Tout", "Animés", "Néon", "Abstrait", "Espace", "Nature", "Ville"];
+/** Fonds fournis avec FlashRec : public/wallpapers/w001.jpg… (vignettes dans public/wallpapers/t/). */
+const BUILTIN_COUNT = 151;
+export const BUILTIN: { id: string; name: string; video?: boolean }[] =
+  Array.from({ length: BUILTIN_COUNT }, (_, i) => ({ id: `w${String(i + 1).padStart(3, "0")}`, name: `Fond ${i + 1}` }));
+/** Un fond fourni qui n'existe plus (ancienne version) compte comme « aucun fond ». */
+export const validBg = (v: string) => !v.startsWith("builtin:") || BUILTIN.some((b) => "builtin:" + b.id === v);
 const VIDEO_EXT = ["mp4", "webm", "mov", "m4v"];
 
 export const isVideo = (v: string) =>
@@ -46,7 +36,7 @@ export function bgUrl(v: string): string {
 }
 /** Vignette (image fixe) du fond. */
 function thumbUrl(v: string): string {
-  if (v.startsWith("builtin:")) return `/wallpapers/${v.slice(8)}.jpg`;
+  if (v.startsWith("builtin:")) return `/wallpapers/t/${v.slice(8)}.jpg`;
   return isVideo(v) ? "" : convertFileSrc(v);
 }
 export function bgName(v: string): string {
@@ -80,11 +70,6 @@ export function persoPageHtml() {
       <div class="search">${icon("search", 16)}<input id="pz-search" placeholder="Rechercher un fond d'écran"></div>
       <button class="btn" id="pz-import" style="margin:0">${icon("plus", 15)}<span>Importer une image ou une vidéo</span></button>
     </div>
-    <div class="pz-filters">
-      <div class="chips" id="pz-cats" style="margin:0"></div>
-      <span class="grow"></span>
-      <select id="pz-type"><option value="all">Tous les types</option><option value="img">Images fixes</option><option value="vid">Vidéos</option></select>
-    </div>
     <div class="pz-grid" id="pz-grid"></div>
   </div>`;
 }
@@ -92,7 +77,7 @@ export function persoPageHtml() {
 export function initPerso(ctx: Ctx) {
   const { cfg } = ctx;
   const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector(s) as T;
-  let tab = "discover", cat = "Tout", mine: string[] = [];
+  let tab = "discover", mine: string[] = [];
 
   const loadMine = async () => { mine = await invoke<string[]>("list_backgrounds"); };
 
@@ -143,16 +128,7 @@ export function initPerso(ctx: Ctx) {
     if (tab === "mine") await loadMine();
     render();
   }));
-  const cats = $("#pz-cats");
-  for (const c of CATS) {
-    const b = document.createElement("button");
-    b.className = "chip" + (c === cat ? " on" : "");
-    b.textContent = c;
-    b.onclick = () => { cat = c; cats.querySelectorAll(".chip").forEach((x) => x.classList.toggle("on", x === b)); render(); };
-    cats.append(b);
-  }
   $<HTMLInputElement>("#pz-search").oninput = render;
-  $<HTMLSelectElement>("#pz-type").onchange = render;
 
   $("#pz-import").onclick = async () => {
     const f = await pickFile({
@@ -174,14 +150,11 @@ export function initPerso(ctx: Ctx) {
   function render() {
     const grid = $("#pz-grid");
     const q = $<HTMLInputElement>("#pz-search").value.trim().toLowerCase();
-    const type = $<HTMLSelectElement>("#pz-type").value;
-    cats.style.display = tab === "discover" ? "" : "none";
     let items: { v: string; name: string; cat: string }[] =
       tab === "discover"
-        ? BUILTIN.filter((b) => cat === "Tout" || b.cat === cat).map((b) => ({ v: "builtin:" + b.id, name: b.name, cat: b.cat }))
+        ? BUILTIN.map((b) => ({ v: "builtin:" + b.id, name: b.name, cat: "" }))
         : mine.map((p) => ({ v: p, name: fileName(p), cat: isVideo(p) ? "Vidéo importée" : "Image importée" }));
-    items = items.filter((i) => (!q || i.name.toLowerCase().includes(q)) &&
-      (type === "all" || (type === "vid") === isVideo(i.v)));
+    items = items.filter((i) => !q || i.name.toLowerCase().includes(q) || i.name.replace(/\D/g, "") === q);
     grid.innerHTML = "";
     if (!items.length) {
       grid.innerHTML = `<div class="pz-empty">${tab === "mine" && !mine.length
@@ -197,7 +170,7 @@ export function initPerso(ctx: Ctx) {
       card.innerHTML = `
         <div class="pz-img" style="${t ? `background-image:url('${t}')` : ""}">
           ${!t ? `<video src="${bgUrl(it.v)}#t=1" muted preload="metadata"></video>` : ""}
-          <span class="pz-badge">${isVideo(it.v) ? icon("play", 11) + "Vidéo" : "Image fixe"}</span>
+          ${isVideo(it.v) ? `<span class="pz-badge">${icon("play", 11)}Vidéo</span>` : ""}
           ${used ? `<span class="pz-used">${icon("check", 12)}Utilisé</span>` : ""}
         </div>
         <div class="pz-name"><b></b>${used ? "<span>Appliqué</span>" : ""}</div>

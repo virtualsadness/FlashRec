@@ -1,35 +1,32 @@
 //! Capture d'écran PNG de ce qui est filmé (écran ou fenêtre de l'appli), copiée dans le presse-papiers.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 
-use crate::ffmpeg;
+use crate::native::capture::{Capture, Gpu};
+use crate::native::image;
 
 static BUSY: Mutex<()> = Mutex::new(());
 
-fn args(hwnd: isize, monitor: u64, out: &Path) -> Vec<String> {
-    let grab = if hwnd != 0 {
-        format!("gfxcapture=hwnd={hwnd}:max_framerate=30:capture_cursor=0")
-    } else {
-        format!("ddagrab=output_idx={monitor}:framerate=30:draw_mouse=0")
-    };
-    // 3e image : la toute première peut être vide le temps que la capture démarre
-    [
-        "-hide_banner", "-loglevel", "error", "-y", "-filter_complex", &format!("{grab},hwdownload,format=bgra[v]"),
-        "-map", "[v]", "-frames:v", "3", "-update", "1", "-compression_level", "3", &out.to_string_lossy(),
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect()
+/// Une image de la fenêtre (ou de l'écran), par la capture de Windows, sans le curseur.
+fn grab(hwnd: isize, monitor: u64) -> Result<(Vec<u8>, u32, u32), String> {
+    crate::audio::wasapi::co_init();
+    let gpu = Gpu::new().map_err(|e| e.to_string())?;
+    let mut cap = Capture::new(&gpu, hwnd, monitor as usize, false).map_err(|e| e.to_string())?;
+    if !cap.first(1500).map_err(|e| e.to_string())? {
+        return Err("aucune image reçue".into());
+    }
+    // 2e image : la toute première peut être incomplète le temps que la capture démarre
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let _ = cap.grab();
+    gpu.read_bgra(cap.tex.as_ref().unwrap()).map_err(|e| e.to_string())
 }
 
-pub fn take(ff: &PathBuf, folder: &Path, hwnd: isize, monitor: u64) -> Result<PathBuf, String> {
+pub fn take(folder: &Path, hwnd: isize, monitor: u64) -> Result<PathBuf, String> {
     let Ok(_g) = BUSY.try_lock() else { return Err(String::new()) };
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let stamp = chrono::Local::now().format("%Y-%m-%d %H-%M-%S").to_string();
@@ -42,34 +39,15 @@ pub fn take(ff: &PathBuf, folder: &Path, hwnd: isize, monitor: u64) -> Result<Pa
     let mut last = String::new();
     let tries: Vec<isize> = if hwnd != 0 { vec![hwnd, 0] } else { vec![0] };
     for h in tries {
-        let mut child = ffmpeg::command(ff)
-            .args(args(h, monitor, &out))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        ffmpeg::tie_to_app(&child);
-        let t = std::time::Instant::now();
-        let ok = loop {
-            if let Ok(Some(s)) = child.try_wait() {
-                break s.success();
+        match grab(h, monitor).and_then(|(px, w, hh)| image::save(&out, &px, w, hh, None).map_err(|e| e.to_string())) {
+            Ok(()) => {
+                copy_files_to_clipboard(&[out.clone()]);
+                return Ok(out);
             }
-            if t.elapsed() > Duration::from_secs(8) {
-                let _ = child.kill();
-                break false;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        if ok && out.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-            copy_files_to_clipboard(&[out.clone()]);
-            return Ok(out);
-        }
-        if let Ok(o) = child.wait_with_output() {
-            last = String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or_default().to_string();
+            Err(e) => last = e,
         }
     }
-    Err(format!("Capture d'écran impossible{}", if last.is_empty() { ".".into() } else { format!(" : {last}") }))
+    Err(format!("Capture d'écran impossible : {last}"))
 }
 
 /// Met des fichiers dans le presse-papiers (CF_HDROP) : Ctrl+V dans Discord les envoie.
