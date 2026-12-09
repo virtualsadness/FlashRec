@@ -1,5 +1,16 @@
 [
   {
+    "version": "2.0.2",
+    "date": "2026-12-09",
+    "title": "Langues et effet verre",
+    "items": [
+      "FlashRec en 9 langues : bouton de traduction en haut à droite",
+      "Bouton « Nouvelle version » en haut à droite avec la liste des nouveautés",
+      "Effet verre plus transparent et plus flou sur les panneaux",
+      "Ton compte Discord plus grand dans le menu, avec un reflet sur ton pseudo"
+    ]
+  },
+  {
     "version": "2.0.1",
     "date": "2026-12-09",
     "title": "Connexion Discord et lecteur",

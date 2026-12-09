@@ -21,7 +21,7 @@ async function renderAccount() {
   const a = await invoke<Account | null>("discord_account");
   const set = document.querySelector<HTMLElement>("#set-account");
   if (a) {
-    box.innerHTML = `<button class="acct" title="Connecté avec Discord">${avatarHtml(a, 30)}<span><b>${esc(a.name)}</b><small>@${esc(a.username)}</small></span></button>`;
+    box.innerHTML = `<button class="acct" title="Connecté avec Discord">${avatarHtml(a, 40)}<span><b>${esc(a.name)}</b><small>@${esc(a.username)}</small></span></button>`;
     (box.querySelector(".acct") as HTMLElement).onclick = (e) => {
       const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
       menu(r.left, r.top - 50, [["close", "Se déconnecter", () => logout(), true]]);
@@ -94,7 +94,8 @@ async function checkUpdate(manual: boolean) {
 }
 
 /** Télécharge, installe et relance. `btn` affiche la progression. */
-async function install(u: Update, btn: HTMLElement) {
+async function install(u: Update, btn: HTMLElement, show?: (text: string, pct: number) => void) {
+  const say = show ?? ((t: string) => { btn.textContent = t; });
   btn.setAttribute("disabled", "");
   let total = 0, got = 0;
   try {
@@ -102,34 +103,62 @@ async function install(u: Update, btn: HTMLElement) {
       if (ev.event === "Started") total = ev.data.contentLength ?? 0;
       if (ev.event === "Progress") {
         got += ev.data.chunkLength;
-        btn.textContent = total ? `${Math.round((got / total) * 100)} %` : "Téléchargement…";
+        const p = total ? Math.round((got / total) * 100) : 0;
+        say(total ? `${p} %` : "Téléchargement…", p);
       }
-      if (ev.event === "Finished") btn.textContent = "Installation…";
+      if (ev.event === "Finished") say("Installation…", 100);
     });
     await relaunch();
   } catch (e) {
     toast(`Mise à jour impossible : ${e}`, 6000);
     btn.removeAttribute("disabled");
-    btn.textContent = "Réessayer";
+    say("Réessayer", 0);
   }
 }
 
-function showBanner(u: Update) {
-  document.querySelector(".update")?.remove();
-  const b = document.createElement("div");
-  b.className = "update";
-  b.innerHTML = `${icon("export", 18)}<div><b>FlashRec ${esc(u.version)} est disponible</b>
-    <div class="small">${esc(notes(u.body)[0] ?? "Améliorations et corrections")}</div></div>
-    <button class="btn primary" style="margin:0">Installer</button><button class="iconbtn" title="Plus tard">${icon("close", 16)}</button>`;
-  const [inst, later] = b.querySelectorAll("button");
-  later.addEventListener("click", () => b.remove());
-  inst.addEventListener("click", () => install(u, inst));
-  document.body.append(b);
+/** Bouton « Nouvelle version » en haut à droite + fenêtre avec les nouveautés. */
+export function showBanner(u: Update) {
+  document.querySelector("#upd-pill")?.remove();
+  const pill = document.createElement("button");
+  pill.id = "upd-pill";
+  pill.innerHTML = `${icon("upcircle", 17)}<span>Nouvelle version</span>`;
+  document.querySelector("#quick")!.prepend(pill);
+  pill.onclick = (e) => {
+    e.stopPropagation();
+    const open = document.querySelector("#upd-pop");
+    if (open) { closePop(); return; }
+    const n = notes(u.body);
+    const pop = document.createElement("div");
+    pop.id = "upd-pop";
+    pop.innerHTML = `<div class="up-head"><div class="up-logo">${icon("bolt", 24)}</div><div><b>FlashRec</b><small>v${esc(u.version)}</small></div></div>
+      <ol class="up-notes">${(n.length ? n : ["Améliorations et corrections"]).map((l) => `<li>${esc(l)}</li>`).join("")}</ol>
+      <button class="up-go"><i class="up-fill"></i><span>Mise à jour…</span></button>`;
+    const r = pill.getBoundingClientRect();
+    pop.style.left = `${Math.max(12, r.left)}px`;
+    pop.style.top = `${r.bottom + 8}px`;
+    document.body.append(pop);
+    const go = pop.querySelector<HTMLElement>(".up-go")!;
+    go.onclick = () => install(u, go, (t, p) => {
+      go.querySelector("span")!.textContent = t;
+      (go.querySelector(".up-fill") as HTMLElement).style.width = `${p}%`;
+    });
+    setTimeout(() => addEventListener("mousedown", outside, true));
+  };
+}
+function outside(e: Event) { if (!(e.target as HTMLElement).closest("#upd-pop, #upd-pill")) closePop(); }
+function closePop() {
+  const p = document.querySelector<HTMLElement>("#upd-pop");
+  removeEventListener("mousedown", outside, true);
+  if (!p) return;
+  p.classList.add("out");
+  setTimeout(() => p.remove(), 160);
 }
 
 /** Notes de version (texte de la release GitHub) -> lignes sans puces ni titres. */
 function notes(body?: string): string[] {
-  return (body ?? "").split("\n").map((l) => l.replace(/^\s*([-*•]|#+)\s*/, "").trim()).filter(Boolean);
+  // les titres (« ## … ») et la ligne « **Installer** » de la page GitHub ne sont pas des nouveautés
+  return (body ?? "").split("\n").filter((l) => !/^\s*(#|\*\*)/.test(l))
+    .map((l) => l.replace(/^\s*([-*•]|\d+\.)\s*/, "").trim()).filter(Boolean);
 }
 
 /** Carte « nouvelle version » sur la page Autres paramètres. */

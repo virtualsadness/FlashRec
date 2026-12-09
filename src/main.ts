@@ -12,6 +12,7 @@ import { initAccount, settingsCardsHtml, aboutPageHtml } from "./account";
 import { capturesPageHtml, initCaptures, refreshCaptures } from "./captures";
 import { watchPageHtml, initViewer, openViewer, stopViewer } from "./viewer";
 import { persoPageHtml, initPerso, isVideo, bgUrl, bgName } from "./personalize";
+import { setLang, currentLang, LANGS } from "./i18n";
 
 type Cfg = Record<string, any>;
 type Theme = Record<string, string>;
@@ -105,6 +106,12 @@ function buildQuick() {
   const items: [string, string, string, (b: HTMLElement) => void][] = [
     ["q-perso", "shirt", "Personnalisation", () => go("perso")],
     ["q-mode", "moon", "Thème", () => setMode(cfg.mode === "light" ? "dark" : "light")],
+    ["q-lang", "translate", "Langue", (b) => {
+      const r = b.getBoundingClientRect();
+      menu(r.left - 60, r.bottom + 6, LANGS.map(([k, name]) =>
+        [k === currentLang() ? "check" : "", name, () => { setLang(k); setCfg("lang", k); }] as [string, string, () => void]));
+      document.querySelector(".ctx")?.classList.add("lang-menu");
+    }],
     ["q-color", "palette", "Couleurs", (b) => {
       const r = b.getBoundingClientRect();
       menu(r.left - 150, r.bottom + 6, Object.entries(THEMES as Record<string, Theme>).map(([k, t]) =>
@@ -518,6 +525,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   buildPages();
   buildQuick();
   go("clips");
+  setLang(cfg.lang || "fr");
   initLibrary({
     toast, cfg: () => cfg,
     openEditor: (p) => { openEditor(p); go("editor"); },
@@ -570,6 +578,37 @@ window.addEventListener("DOMContentLoaded", async () => {
 async function selftest() {
   const mode = await invoke<string>("selftest_mode");
   if (mode === "fullscreen") return selftestFs();
+  if (mode === "i18n") {
+    const arg = await invoke<string>("selftest_mode_arg");   // "en"
+    await setCfg("bg_image", "builtin:galaxie"); await setCfg("bg_dim", 30); await setCfg("bg_blur", 0);
+    applyTheme(cfg.theme); applyBackground();
+    setLang(arg || "en");
+    const { showBanner } = await import("./account");
+    showBanner({ version: "2.0.2", body: ["## Nouveautés", "- Traduction en 9 langues", "- Effet verre plus transparent", "- Bouton de mise à jour en haut à droite"].join("\n"), downloadAndInstall: async () => {} } as any);
+    setTimeout(() => (document.querySelector("#upd-pill") as HTMLElement)?.click(), 2500);
+    setTimeout(() => { document.querySelector("#upd-pop")?.remove(); go("settings"); }, 6000);
+    setTimeout(() => go("about"), 9000);
+    return;
+  }
+  if (mode === "strings") {
+    // liste tous les textes visibles de l'interface (pour les traductions)
+    setTimeout(() => {
+      const out = new Set<string>();
+      const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      for (let n = w.nextNode(); n; n = w.nextNode()) {
+        const p = n.parentElement;
+        if (!p || p.closest("script,style,svg")) continue;
+        const t = (n.nodeValue ?? "").trim();
+        if (/[A-Za-zÀ-ÿ]{2}/.test(t)) out.add(t);
+      }
+      document.querySelectorAll("[title],[placeholder],[data-tip]").forEach((el) => {
+        for (const a of ["title", "placeholder", "data-tip"]) { const v = el.getAttribute(a)?.trim(); if (v && /[A-Za-zÀ-ÿ]{2}/.test(v)) out.add(v); }
+      });
+      document.querySelectorAll("option").forEach((o) => { const t = o.textContent?.trim(); if (t) out.add(t); });
+      invoke("selftest_log", { msg: "STRINGS " + JSON.stringify([...out]) });
+    }, 4000);
+    return;
+  }
   if (mode === "style") {
     const arg = await invoke<string>("selftest_mode_arg");   // "builtin:xxx|light"
     const [bgv, md] = arg.split("|");

@@ -30,6 +30,7 @@ fn defaults() -> Map<String, Value> {
         "bg_image": "",
         "mode": "dark",
         "sidebar_mini": false,
+        "lang": "fr",
         "bg_dim": 55,
         "bg_blur": 4,
         "open_editor_after_save": false,
