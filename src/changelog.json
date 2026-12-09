@@ -1,5 +1,14 @@
 [
   {
+    "version": "2.1.1",
+    "date": "2026-12-09",
+    "title": "Mises à jour plus simples",
+    "items": [
+      "Le bouton « Nouvelle version » apparaît sans relancer FlashRec",
+      "Les nouveautés s'affichent dans ta langue"
+    ]
+  },
+  {
     "version": "2.1.0",
     "date": "2026-12-09",
     "title": "Plus besoin de FFmpeg",
