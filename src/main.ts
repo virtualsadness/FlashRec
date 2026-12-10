@@ -642,7 +642,30 @@ async function selftest() {
     await new Promise((r) => setTimeout(r, 400));
     const arg = await invoke<string>("selftest_mode_arg");
     if (arg === "card") return;   // seulement la page, pour voir le bouton
+    const measure = arg === "fps";
+    (window as any).__secTest = true;   // la fenêtre de test n'a jamais le focus
     document.querySelector<HTMLElement>("#sec-open")?.click();
+    if (measure) {
+      // chaque écran : animations en cours dès l'affichage ? images par seconde et à-coups (> 50 ms)
+      for (let k = 0; k < 7; k++) {
+        await new Promise((r) => setTimeout(r, 150));
+        const st = document.querySelector("#sec-stage")!;
+        const anims = st.getAnimations({ subtree: true });
+        const running = anims.filter((a) => a.playState === "running").length;
+        const t0 = performance.now(); let frames = 0, last = t0, worst = 0, jank = 0;
+        await new Promise<void>((done) => { const f = (t: number) => { frames++; const d = t - last; worst = Math.max(worst, d); if (d > 50) jank++; last = t; if (t - t0 < 2500) requestAnimationFrame(f); else done(); }; requestAnimationFrame(f); });
+        await invoke("selftest_log", { msg: `écran ${k + 1} : ${running}/${anims.length} animations en route après 0,15 s · ${(frames / 2.5).toFixed(0)} i/s · pire image ${worst.toFixed(0)} ms · à-coups ${jank}` });
+        document.querySelector<HTMLElement>("#sec-next")?.click();
+      }
+      (window as any).__secTest = false;
+      window.dispatchEvent(new Event("blur"));
+      await new Promise((r) => setTimeout(r, 200));
+      const st = document.querySelector("#sec-stage")!;
+      const anims = st.getAnimations({ subtree: true });
+      await invoke("selftest_log", { msg: `appli en arrière-plan : ${anims.filter((a) => a.playState === "running").length}/${anims.length} animations en route` });
+      await invoke("selftest_log", { msg: "FIN actions" });
+      return;
+    }
     const n = Number(arg) || 0;
     for (let i = 0; i < n; i++) document.querySelector<HTMLElement>("#sec-next")?.click();
     return;

@@ -9,7 +9,7 @@ const REPO = "https://github.com/virtualsadness/FlashRec";
 
 type Scene = { id: string; title: string; text: string; proof: string; stage: string; action?: [string, () => void] };
 
-const dots = (n: number, cls = "sc-dot") => Array.from({ length: n }, (_, i) => `<i class="${cls}" style="animation-delay:${(i * 0.45).toFixed(2)}s"></i>`).join("");
+const dots = (n: number, cls = "sc-dot") => Array.from({ length: n }, (_, i) => `<i class="${cls}" style="animation-delay:-${(i * 0.45).toFixed(2)}s"></i>`).join("");
 
 const SCENES: Scene[] = [
   {
@@ -91,9 +91,9 @@ const SCENES: Scene[] = [
     proof: "Rien de ce que tu tapes n'est enregistré ni envoyé.",
     stage: `
       <div class="sc-keys">
-        ${["Z", "Q", "S", "D", "A", "E"].map((k, i) => `<span class="sc-key" style="animation-delay:${(i * 0.35).toFixed(2)}s">${k}</span>`).join("")}
+        ${["Z", "Q", "S", "D", "A", "E"].map((k, i) => `<span class="sc-key" style="animation-delay:${(i * 0.25 - 3.2).toFixed(2)}s">${k}</span>`).join("")}
         <span class="sc-key hit">F9</span>
-        ${["Espace", "R"].map((k, i) => `<span class="sc-key" style="animation-delay:${(2.4 + i * 0.35).toFixed(2)}s">${k}</span>`).join("")}
+        ${["Espace", "R"].map((k, i) => `<span class="sc-key" style="animation-delay:${(2.1 + i * 0.3 - 3.2).toFixed(2)}s">${k}</span>`).join("")}
       </div>
       <div class="sc-bin">${icon("trash", 18)}<span>Touches ignorées, rien n'est gardé</span></div>
       <div class="sc-saved">${icon("film", 18)}<span>F9 : clip sauvegardé</span></div>`,
@@ -168,6 +168,7 @@ export function openSecurity() {
     const st = pop.querySelector<HTMLElement>("#sec-stage")!;
     st.className = `sec-stage st-${s.id}`;
     st.innerHTML = s.stage; // nouveau contenu = les animations repartent de zéro
+    st.classList.toggle("idle", (document.hidden || !document.hasFocus()) && (window as any).__secTest !== true);
     pop.querySelector("#sec-title")!.textContent = s.title;
     pop.querySelector("#sec-text")!.textContent = s.text;
     pop.querySelector("#sec-proof")!.textContent = s.proof;
@@ -189,7 +190,27 @@ export function openSecurity() {
     void (pop.querySelector(".sec-box") as HTMLElement).offsetWidth;
     pop.querySelector(".sec-box")!.classList.add("swap");
   };
-  const close = () => { clearInterval(timer); pop.classList.add("out"); setTimeout(() => pop.remove(), 200); document.removeEventListener("keydown", onKey); };
+  // les animations ne tournent que si on les voit : FlashRec au premier plan et fenêtre affichée
+  const stage = () => pop.querySelector<HTMLElement>("#sec-stage");
+  const visible = () => (!document.hidden && document.hasFocus()) || (window as any).__secTest === true;
+  const sync = () => stage()?.classList.toggle("idle", !visible());
+  window.addEventListener("focus", sync);
+  window.addEventListener("blur", sync);
+  document.addEventListener("visibilitychange", sync);
+  // le fond vidéo derrière ne sert à rien pendant ce temps : on le met en pause (moins de travail = plus fluide)
+  const bgv = document.querySelector<HTMLVideoElement>("#bg-video");
+  const bgWasPlaying = !!bgv && !bgv.paused;
+  bgv?.pause();
+  const close = () => {
+    clearInterval(timer);
+    pop.classList.add("out");
+    setTimeout(() => pop.remove(), 200);
+    document.removeEventListener("keydown", onKey);
+    window.removeEventListener("focus", sync);
+    window.removeEventListener("blur", sync);
+    document.removeEventListener("visibilitychange", sync);
+    if (bgv && bgWasPlaying && document.hasFocus()) bgv.play().catch(() => {});
+  };
   const onKey = (e: KeyboardEvent) => {
     if (e.key === "Escape") close();
     else if (e.key === "ArrowRight") show(cur + 1);
@@ -202,14 +223,15 @@ export function openSecurity() {
   pop.querySelector<HTMLElement>("#sec-next")!.onclick = () => show(cur + 1);
   pop.querySelectorAll<HTMLElement>(".sec-pip").forEach((p) => (p.onclick = () => show(Number(p.dataset.i))));
   const box = pop.querySelector<HTMLElement>(".sec-box")!;
-  box.onmouseenter = () => { paused = true; box.classList.add("paused"); };
-  box.onmouseleave = () => { paused = false; box.classList.remove("paused"); };
+  // souris dessus : on laisse le temps de lire (pas de passage à l'écran suivant), l'animation continue
+  box.onmouseenter = () => { paused = true; };
+  box.onmouseleave = () => { paused = false; };
   clearInterval(timer);
   // défile tout seul (8 s par écran), sauf quand la souris est dessus pour lire tranquillement
   let left = 8000;
   timer = window.setInterval(() => {
     if (!document.body.contains(pop)) return clearInterval(timer);
-    if (paused) return;
+    if (paused || !visible()) return;
     left -= 100;
     if (left <= 0) { left = 8000; if (cur < SCENES.length - 1) show(cur + 1); else clearInterval(timer); }
     pop.querySelector<HTMLElement>(".sec-pip.on i")?.style.setProperty("--p", `${100 - left / 80}%`);
@@ -217,6 +239,7 @@ export function openSecurity() {
   const resetTimer = () => { left = 8000; };
   pop.querySelectorAll("button").forEach((b) => b.addEventListener("click", resetTimer));
   show(0);
+  sync();
 }
 
 export function initSecurity() {
