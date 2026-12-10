@@ -30,7 +30,7 @@ latest = {
     "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "platforms": {"windows-x86_64": {
         "signature": open(exe + ".sig").read().strip(),
-        "url": f"https://github.com/virtualsadness/FlashRec/releases/download/v{ver}/{name}",
+        "url": f"https://github.com/virtualsadness/FlashRec-releases/releases/download/v{ver}/{name}",
     }},
 }
 os.makedirs(out, exist_ok=True)

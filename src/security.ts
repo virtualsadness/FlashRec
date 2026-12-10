@@ -5,7 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import { icon } from "./icons";
 
-const REPO = "https://github.com/virtualsadness/FlashRec";
+const DOWNLOADS = "https://github.com/virtualsadness/FlashRec-releases/releases/latest";
 
 type Scene = { id: string; title: string; text: string; proof: string; stage: string; action?: [string, () => void] };
 
@@ -114,15 +114,17 @@ const SCENES: Scene[] = [
   },
   {
     id: "open",
-    title: "Le code est public",
-    text: "Tout le code de FlashRec est visible sur GitHub. N'importe qui peut le lire et vérifier ce que l'appli fait vraiment.",
+    title: "Une seule page officielle",
+    text: "FlashRec et ses mises à jour viennent uniquement de la page officielle sur GitHub. Si quelqu'un t'envoie FlashRec par un autre lien, ne l'installe pas.",
     proof: "Si Windows affiche « Windows a protégé votre ordinateur », c'est parce que FlashRec n'a pas de certificat payant, pas parce qu'il est dangereux.",
     stage: `
-      <div class="sc-code">
-        <div class="sc-lines">${Array.from({ length: 14 }, (_, i) => `<i style="width:${30 + ((i * 37) % 55)}%;margin-left:${(i % 4) * 14}px"></i>`).join("")}</div>
-        <div class="sc-lens">${icon("search", 42)}</div>
-      </div>`,
-    action: ["Voir le code sur GitHub", () => openUrl(REPO).catch(() => {})],
+      <div class="sc-row">
+        <div class="sc-node ok">${icon("shield", 30)}<span>Page officielle</span></div>
+        <div class="sc-flow">${dots(4)}</div>
+        <div class="sc-node hot">${icon("bolt", 30)}<span>FlashRec</span></div>
+      </div>
+      <div class="sc-cloud">${icon("globe", 28)}<span>Lien inconnu</span><b class="sc-x">${icon("close", 22)}</b></div>`,
+    action: ["Ouvrir la page officielle", () => openUrl(DOWNLOADS).catch(() => {})],
   },
 ];
 
