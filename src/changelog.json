@@ -1,5 +1,14 @@
 [
   {
+    "version": "2.1.6",
+    "date": "2026-12-11",
+    "title": "Logo et sécurité",
+    "items": [
+      "Nouveau logo FlashRec",
+      "« Ta sécurité » dans Autres paramètres : ce que FlashRec fait, et ne fait pas, avec ton PC"
+    ]
+  },
+  {
     "version": "2.1.5",
     "date": "2026-12-09",
     "title": "Stabilité",
