@@ -6,6 +6,7 @@ import { icon } from "./icons";
 import { menu } from "./library";
 import CHANGELOG from "./changelog.json";
 import { currentLang } from "./i18n";
+import { securityCardHtml, initSecurity } from "./security";
 import { notify, unnotify } from "./notify";
 
 type Account = { id: string; username: string; name: string; avatar: string };
@@ -221,6 +222,7 @@ export function aboutPageHtml() {
           <small id="upd-last"></small></div>
       </div>
       <div id="upd-new"></div>
+      ${securityCardHtml()}
       <div class="kicker" style="margin-top:26px">Nouveautés</div>
       <div class="ab-log">
         ${CHANGELOG.map((r, i) => `
@@ -247,6 +249,7 @@ export async function initAccount(t: (t: string, ms?: number) => void) {
   }
   localStorage.setItem("flashrec.version", ver);
   unnotify(`update-${ver}`);
+  initSecurity();
   const b = document.querySelector<HTMLElement>("#btn-upd");
   if (b) b.onclick = () => checkUpdate(true);
   setTimeout(() => checkUpdate(false).then(() => { started = true; }), 4000);

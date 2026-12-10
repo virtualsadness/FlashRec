@@ -636,6 +636,17 @@ async function selftest() {
     setTimeout(() => go("about"), 9000);
     return;
   }
+  if (mode === "security") {
+    // auto-test : ouvre « Ta sécurité » sur l'écran n° ARG (sans défilement automatique)
+    document.querySelector<HTMLElement>('.nav[data-page="about"]')?.click();
+    await new Promise((r) => setTimeout(r, 400));
+    const arg = await invoke<string>("selftest_mode_arg");
+    if (arg === "card") return;   // seulement la page, pour voir le bouton
+    document.querySelector<HTMLElement>("#sec-open")?.click();
+    const n = Number(arg) || 0;
+    for (let i = 0; i < n; i++) document.querySelector<HTMLElement>("#sec-next")?.click();
+    return;
+  }
   if (mode === "actions") {
     // auto-test : refait les actions qui fermaient l'appli (changer la cible, export Discord), en boucle
     const log = (m: string) => invoke("selftest_log", { msg: m });
