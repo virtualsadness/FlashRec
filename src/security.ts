@@ -31,7 +31,7 @@ const SCENES: Scene[] = [
   {
     id: "net",
     title: "Deux connexions seulement, et tu sais lesquelles",
-    text: "FlashRec parle à GitHub pour vérifier les mises à jour, et à Discord seulement si tu cliques sur « Se connecter ». C'est tout.",
+    text: "FlashRec parle à GitHub pour vérifier les mises à jour, et à Discord pour ta connexion et ton statut « Joue à FlashRec », que tu peux couper dans les réglages. C'est tout.",
     proof: "Pas de publicité, pas de pistage, pas de serveur caché.",
     stage: `
       <div class="sc-net">
@@ -41,7 +41,7 @@ const SCENES: Scene[] = [
         </svg>
         <div class="sc-node hot center">${icon("bolt", 30)}<span>FlashRec</span></div>
         <div class="sc-node ok n1">${icon("upcircle", 24)}<span>GitHub · mises à jour</span></div>
-        <div class="sc-node ok n2">${icon("discord", 24)}<span>Discord · si tu te connectes</span></div>
+        <div class="sc-node ok n2">${icon("discord", 24)}<span>Discord · ton profil</span></div>
         <div class="sc-node no n3">${icon("close", 20)}<span>Publicité</span></div>
         <div class="sc-node no n4">${icon("close", 20)}<span>Pistage</span></div>
       </div>`,

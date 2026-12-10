@@ -348,6 +348,8 @@ function buildPages() {
             <span>Ouvrir l'éditeur après chaque sauvegarde</span></label>
           <label class="switch"><input type="checkbox" data-cfg="sound_on_save"><span class="track"></span>
             <span>Bip de confirmation à la sauvegarde</span></label>
+          <label class="switch"><input type="checkbox" data-cfg="discord_presence"><span class="track"></span>
+            <span>Afficher « Joue à FlashRec » sur mon profil Discord</span></label>
         </div>
       </div>
     </div>`;

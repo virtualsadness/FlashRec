@@ -5,6 +5,7 @@ mod editor;
 mod hotkeys;
 mod library;
 mod native;
+mod presence;
 mod recorder;
 mod screenshot;
 mod system;
@@ -606,6 +607,7 @@ pub fn run() {
                     }
                 }),
             );
+            presence::start(cfg.clone(), rec.clone());
             app.manage(Core { cfg, rec: rec.clone(), keys, job: Default::default() });
             rec.start();
             if cfg!(debug_assertions) && std::env::var("FLASHREC_SELFTEST").as_deref() == Ok("edit") {
