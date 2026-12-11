@@ -1,5 +1,15 @@
 [
   {
+    "version": "2.1.8",
+    "date": "2026-12-11",
+    "title": "Discord et nouveau logo",
+    "items": [
+      "Statut « Joue à FlashRec » sur ton profil Discord, aux couleurs de ton thème (désactivable)",
+      "Clique sur ton pseudo pour voir ta carte de profil : bannière, badges, activité et statut perso",
+      "Nouveau logo violet"
+    ]
+  },
+  {
     "version": "2.1.7",
     "date": "2026-12-11",
     "title": "Nouvelle page de téléchargement",
