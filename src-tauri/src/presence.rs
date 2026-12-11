@@ -13,7 +13,12 @@ use serde_json::{json, Value};
 use crate::config::Config;
 use crate::recorder::Recorder;
 
-const LOGO: &str = "https://raw.githubusercontent.com/virtualsadness/FlashRec-releases/main/logo-v2.png";
+/// logo aux couleurs du thème choisi dans FlashRec (une image par thème dans FlashRec-releases)
+fn logo(theme: &str) -> String {
+    const THEMES: [&str; 8] = ["rouge", "sakura", "violet", "ocean", "emeraude", "or", "cyber", "glace"];
+    let t = if THEMES.contains(&theme) { theme } else { "violet" };
+    format!("https://raw.githubusercontent.com/virtualsadness/FlashRec-releases/main/logo-{t}.png")
+}
 const PAGE: &str = "https://github.com/virtualsadness/FlashRec-releases/releases/latest";
 
 static STARTED: OnceLock<u64> = OnceLock::new();
@@ -77,7 +82,7 @@ fn activity(cfg: &Config, rec: &Recorder, started: u64) -> Value {
         "details": details,
         "state": state,
         "timestamps": { "start": started },
-        "assets": { "large_image": LOGO, "large_text": "FlashRec" },
+        "assets": { "large_image": logo(&cfg.get_str("theme")), "large_text": "FlashRec" },
         "buttons": [{ "label": if en { "Get FlashRec" } else { "Télécharger FlashRec" }, "url": PAGE }]
     })
 }

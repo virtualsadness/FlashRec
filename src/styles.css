@@ -1097,8 +1097,9 @@ body.light .sec-box { background: #fbfbfd; }
 .pf-sec { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: #111214; }
 .pf-h { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .02em; color: #b5bac1; margin-bottom: 8px; }
 .pf-act { display: flex; gap: 12px; align-items: center; }
-.pf-app { width: 60px; height: 60px; flex: none; border-radius: 14px; display: grid; place-items: center; color: #fff; background: linear-gradient(135deg, #7a5cf5, #3b2b7a); }
-.pf-app svg { fill: none; stroke: #fff; }
+.pf-app { width: 60px; height: 60px; flex: none; border-radius: 14px; display: grid; place-items: center; color: #fff; background: linear-gradient(135deg, var(--accent), var(--accent-dim)); }
+.pf-app svg { fill: none; stroke: currentColor; }
+body[data-theme="glace"] .pf-app { color: #10131a; background: linear-gradient(135deg, #e9eef5, #7d8796); }
 .pf-act-txt { min-width: 0; display: flex; flex-direction: column; gap: 1px; font-size: 13px; color: #dbdee1; }
 .pf-act-txt b { font-size: 14px; color: #f2f3f5; }
 .pf-act-txt span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

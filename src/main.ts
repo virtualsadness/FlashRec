@@ -39,6 +39,7 @@ const LIGHT = {
 
 function applyTheme(name: string) {
   const t = { ...((THEMES as Record<string, Theme>)[name] ?? (THEMES as Record<string, Theme>).rouge) };
+  document.body.dataset.theme = name;
   const light = cfg.mode === "light";
   if (light) {
     Object.assign(t, LIGHT);
