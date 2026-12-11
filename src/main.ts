@@ -638,6 +638,12 @@ async function selftest() {
     setTimeout(() => go("about"), 9000);
     return;
   }
+  if (mode === "profile") {
+    // auto-test : ouvre la carte de profil Discord
+    await new Promise((r) => setTimeout(r, 1500));
+    document.querySelector<HTMLElement>(".acct")?.click();
+    return;
+  }
   if (mode === "security") {
     // auto-test : ouvre « Ta sécurité » sur l'écran n° ARG (sans défilement automatique)
     document.querySelector<HTMLElement>('.nav[data-page="about"]')?.click();

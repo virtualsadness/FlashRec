@@ -3,13 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { icon } from "./icons";
-import { menu } from "./library";
 import CHANGELOG from "./changelog.json";
 import { currentLang } from "./i18n";
 import { securityCardHtml, initSecurity } from "./security";
 import { notify, unnotify } from "./notify";
 
-type Account = { id: string; username: string; name: string; avatar: string };
+import { openProfile, closeProfile, type Account } from "./profile";
 let toast: (t: string, ms?: number) => void;
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
@@ -24,10 +23,9 @@ async function renderAccount() {
   const a = await invoke<Account | null>("discord_account");
   const set = document.querySelector<HTMLElement>("#set-account");
   if (a) {
-    box.innerHTML = `<button class="acct" title="Connecté avec Discord">${avatarHtml(a, 40)}<span><b>${esc(a.name)}</b><small>@${esc(a.username)}</small></span></button>`;
+    box.innerHTML = `<button class="acct" title="Voir mon profil">${avatarHtml(a, 40)}<span><b>${esc(a.name)}</b><small>@${esc(a.username)}</small></span></button>`;
     (box.querySelector(".acct") as HTMLElement).onclick = (e) => {
-      const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-      menu(r.left, r.top - 50, [["close", "Se déconnecter", () => logout(), true]]);
+      openProfile(a, (e.currentTarget as HTMLElement).getBoundingClientRect(), { logout, refresh: login });
     };
     if (set) {
       set.innerHTML = `<div class="row">${avatarHtml(a, 40)}<div style="flex:1"><b>${esc(a.name)}</b><div class="small">@${esc(a.username)} · connecté avec Discord</div></div>
@@ -62,6 +60,7 @@ async function login() {
 }
 
 async function logout() {
+  closeProfile();
   await invoke("discord_logout");
   toast("Déconnecté");
   renderAccount();

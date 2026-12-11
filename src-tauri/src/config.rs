@@ -36,6 +36,7 @@ fn defaults() -> Map<String, Value> {
         "open_editor_after_save": false,
         "sound_on_save": true,
         "discord_presence": true,
+        "discord_status": "",
         "autostart": false,
         "ffmpeg_path": ""
     });

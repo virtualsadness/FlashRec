@@ -4,7 +4,8 @@
 // Désactivable dans les réglages (« discord_presence »).
 use std::fs::File;
 use std::io::{Read, Write};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -14,6 +15,14 @@ use crate::recorder::Recorder;
 
 const LOGO: &str = "https://raw.githubusercontent.com/virtualsadness/FlashRec-releases/main/logo-v2.png";
 const PAGE: &str = "https://github.com/virtualsadness/FlashRec-releases/releases/latest";
+
+static STARTED: OnceLock<u64> = OnceLock::new();
+static CONNECTED: AtomicBool = AtomicBool::new(false);
+
+/// (lancement en secondes Unix, statut affiché sur Discord en ce moment)
+pub fn info() -> (u64, bool) {
+    (*STARTED.get().unwrap_or(&0), CONNECTED.load(Ordering::Relaxed))
+}
 
 fn frame(f: &mut File, op: u32, body: &Value) -> std::io::Result<Value> {
     let data = body.to_string().into_bytes();
@@ -62,7 +71,8 @@ fn activity(cfg: &Config, rec: &Recorder, started: u64) -> Value {
         (_, true) => "Open",
     };
     let secs = cfg.get_u64("save_seconds");
-    let state = if en { format!("{secs} s replay") } else { format!("Replay de {secs} s") };
+    let custom: String = cfg.get_str("discord_status").trim().chars().take(100).collect();
+    let state = if !custom.is_empty() { custom } else if en { format!("{secs} s replay") } else { format!("Replay de {secs} s") };
     json!({
         "details": details,
         "state": state,
@@ -74,7 +84,7 @@ fn activity(cfg: &Config, rec: &Recorder, started: u64) -> Value {
 
 pub fn start(cfg: Arc<Config>, rec: Arc<Recorder>) {
     std::thread::spawn(move || {
-        let started = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let started = *STARTED.get_or_init(|| SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
         let mut pipe: Option<File> = None;
         let mut sent = Value::Null;
         let mut nonce = 0u64;
@@ -124,6 +134,7 @@ pub fn start(cfg: Arc<Config>, rec: Arc<Recorder>) {
                     }
                 }
             }
+            CONNECTED.store(on && pipe.is_some() && !sent.is_null(), Ordering::Relaxed);
             std::thread::sleep(Duration::from_secs(5));
         }
     });

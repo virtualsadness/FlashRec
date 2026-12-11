@@ -425,6 +425,18 @@ fn discord_login(app: AppHandle, core: State<Core>) -> Result<discord::Account, 
     Ok(acc)
 }
 
+#[derive(serde::Serialize)]
+struct PresenceInfo {
+    started: u64,
+    connected: bool,
+}
+
+#[tauri::command]
+fn presence_info() -> PresenceInfo {
+    let (started, connected) = presence::info();
+    PresenceInfo { started, connected }
+}
+
 #[tauri::command]
 fn discord_logout() {
     discord::logout();
@@ -747,7 +759,7 @@ pub fn run() {
             hotkeys_resume, buffered_seconds, clips_dir, open_captures, list_clips, list_folders, clip_thumb,
             create_folder, rename_folder, delete_folder, copy_to_folder, rename_clip, delete_clip, copy_clip,
             capture_sources, set_autostart, rec_sources, editor_open, editor_frames, export_plan, export_clip, save_edit,
-            cancel_job, selftest_mode, selftest_log, discord_account, discord_login, discord_logout, app_version, import_background, list_backgrounds, delete_background, selftest_mode_arg, captures_dir, list_captures, copy_capture, delete_capture, watch_audio
+            cancel_job, selftest_mode, selftest_log, discord_account, discord_login, discord_logout, presence_info, app_version, import_background, list_backgrounds, delete_background, selftest_mode_arg, captures_dir, list_captures, copy_capture, delete_capture, watch_audio
         ])
         .run(tauri::generate_context!())
         .expect("impossible de lancer FlashRec");

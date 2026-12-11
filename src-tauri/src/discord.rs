@@ -1,4 +1,4 @@
-//! Connexion Discord : simple identification (pseudo + avatar), scope « identify ».
+//! Connexion Discord : simple identification (profil public : pseudo, avatar, bannière, badges), scope « identify ».
 //! Le navigateur s'ouvre sur la page officielle de Discord ; la réponse revient sur une adresse locale
 //! (http://127.0.0.1:53682/callback). Aucun mot de passe ne passe par FlashRec, et le jeton d'accès
 //! n'est pas conservé : seul le profil public est gardé dans %APPDATA%\FlashRec\account.json.
@@ -23,6 +23,19 @@ pub struct Account {
     pub username: String,
     pub name: String,
     pub avatar: String, // URL de l'avatar (vide = avatar par défaut)
+    // profil public complet (comptes connectés avant la 2.1.8 : vides tant qu'on ne s'est pas reconnecté)
+    #[serde(default)]
+    pub banner: String, // URL de la bannière
+    #[serde(default)]
+    pub accent: Option<u32>, // couleur du profil quand il n'y a pas de bannière
+    #[serde(default)]
+    pub flags: u64, // badges publics (HypeSquad, Développeur actif…)
+    #[serde(default)]
+    pub nitro: u8, // 0 = sans Nitro
+    #[serde(default)]
+    pub decoration: String, // URL de la décoration d'avatar
+    #[serde(default)]
+    pub full: bool,
 }
 
 fn account_file() -> std::path::PathBuf {
@@ -109,6 +122,11 @@ fn fetch_profile(token: &str) -> Result<Account, String> {
         username: String,
         global_name: Option<String>,
         avatar: Option<String>,
+        banner: Option<String>,
+        accent_color: Option<u32>,
+        public_flags: Option<u64>,
+        premium_type: Option<u8>,
+        avatar_decoration_data: Option<serde_json::Value>,
     }
     let me: Me = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -126,7 +144,28 @@ fn fetch_profile(token: &str) -> Result<Account, String> {
         .avatar
         .map(|a| format!("https://cdn.discordapp.com/avatars/{}/{a}.{}?size=128", me.id, if a.starts_with("a_") { "gif" } else { "png" }))
         .unwrap_or_default();
-    Ok(Account { name: me.global_name.unwrap_or_else(|| me.username.clone()), id: me.id, username: me.username, avatar })
+    let banner = me
+        .banner
+        .map(|b| format!("https://cdn.discordapp.com/banners/{}/{b}.{}?size=600", me.id, if b.starts_with("a_") { "gif" } else { "png" }))
+        .unwrap_or_default();
+    let decoration = me
+        .avatar_decoration_data
+        .as_ref()
+        .and_then(|d| d["asset"].as_str())
+        .map(|a| format!("https://cdn.discordapp.com/avatar-decoration-presets/{a}.png?size=160&passthrough=true"))
+        .unwrap_or_default();
+    Ok(Account {
+        name: me.global_name.unwrap_or_else(|| me.username.clone()),
+        id: me.id,
+        username: me.username,
+        avatar,
+        banner,
+        accent: me.accent_color,
+        flags: me.public_flags.unwrap_or(0),
+        nitro: me.premium_type.unwrap_or(0),
+        decoration,
+        full: true,
+    })
 }
 
 /// Ouvre la page Discord et attend la réponse (3 minutes au plus).

@@ -1079,3 +1079,37 @@ body.light .sec-box { background: #fbfbfd; }
 @keyframes scScroll { to { transform: translateY(-60px); } }
 .sc-lens { position: absolute; left: 30px; top: 40px; color: #fff; animation: scLens 5s ease-in-out infinite; }
 @keyframes scLens { 0%, 100% { transform: none; } 25% { transform: translate(200px, 20px); } 50% { transform: translate(280px, 70px); } 75% { transform: translate(90px, 80px); } }
+
+/* ---------------------------------------------------------------- profil façon Discord */
+#pf-pop { position: fixed; z-index: 95; width: 340px; border-radius: 14px; overflow: hidden; color: #f2f3f5;
+  background: #232428; border: 1px solid rgba(255, 255, 255, .08); box-shadow: 0 18px 50px rgba(0, 0, 0, .55); animation: pfIn .16s ease-out; }
+@keyframes pfIn { from { opacity: 0; transform: translateY(8px) scale(.98); } }
+.pf-banner { height: 120px; background-size: cover; background-position: center; }
+.pf-av { position: absolute; left: 16px; top: 76px; width: 88px; height: 88px; border-radius: 50%; background: #232428; padding: 6px; box-sizing: border-box; }
+.pf-av > img:first-child, .pf-ph { width: 76px; height: 76px; border-radius: 50%; object-fit: cover; display: grid; place-items: center; background: #5865f2; font-size: 30px; font-weight: 700; }
+.pf-deco { position: absolute; left: -2px; top: -2px; width: 92px; height: 92px; pointer-events: none; }
+.pf-badges { position: absolute; right: 12px; top: 130px; display: flex; gap: 2px; padding: 3px 5px; border-radius: 8px; background: #111214; }
+.pf-badge { width: 22px; height: 22px; }
+.pf-body { padding: 52px 16px 14px; }
+.pf-name { font-size: 20px; font-weight: 700; line-height: 1.2; }
+.pf-user { font-size: 14px; color: #b5bac1; margin-top: 2px; }
+.pf-hint { display: flex; align-items: center; gap: 6px; margin-top: 10px; padding: 7px 10px; border-radius: 8px; font-size: 12px; color: #f0b232; background: rgba(240, 178, 50, .1); }
+.pf-sec { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: #111214; }
+.pf-h { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .02em; color: #b5bac1; margin-bottom: 8px; }
+.pf-act { display: flex; gap: 12px; align-items: center; }
+.pf-app { width: 60px; height: 60px; flex: none; border-radius: 14px; display: grid; place-items: center; color: #fff; background: linear-gradient(135deg, #7a5cf5, #3b2b7a); }
+.pf-app svg { fill: none; stroke: #fff; }
+.pf-act-txt { min-width: 0; display: flex; flex-direction: column; gap: 1px; font-size: 13px; color: #dbdee1; }
+.pf-act-txt b { font-size: 14px; color: #f2f3f5; }
+.pf-act-txt span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pf-time { color: #23a55a; font-weight: 600; }
+.pf-live { display: flex; align-items: center; gap: 7px; margin-top: 10px; font-size: 12px; color: #b5bac1; }
+.pf-live i { width: 8px; height: 8px; border-radius: 50%; background: #80848e; flex: none; }
+.pf-live.ok i { background: #23a55a; box-shadow: 0 0 8px #23a55a; }
+.pf-live.wait i { background: #f0b232; }
+#pf-status { width: 100%; box-sizing: border-box; height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, .1); background: #1e1f22; color: #f2f3f5; font: inherit; font-size: 13.5px; }
+#pf-status:focus { outline: none; border-color: #7a5cf5; }
+.pf-small { font-size: 11.5px; color: #949ba4; margin-top: 6px; }
+.pf-since { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: #dbdee1; }
+.pf-foot { display: flex; gap: 8px; margin-top: 12px; }
+.pf-foot .btn { flex: 1; margin: 0; justify-content: center; }

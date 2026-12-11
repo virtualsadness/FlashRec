@@ -65,7 +65,7 @@ const SCENES: Scene[] = [
   {
     id: "discord",
     title: "Discord : jamais ton mot de passe",
-    text: "La connexion se fait sur le vrai site discord.com. FlashRec reçoit seulement ton pseudo et ton avatar.",
+    text: "La connexion se fait sur le vrai site discord.com. FlashRec reçoit seulement ton profil public : pseudo, avatar, bannière et badges.",
     proof: "Il ne peut ni lire tes messages, ni écrire à ta place, ni voir tes serveurs.",
     stage: `
       <div class="sc-row">
