@@ -1,49 +1,15 @@
 <!DOCTYPE html>
-<html><head><meta charset="utf-8"><style>
-html,body{margin:0;padding:0;background:transparent;width:1024px;height:1024px;overflow:hidden}
-svg{display:block}
-</style></head><body>
-<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+<!-- Logo FlashRec : carré arrondi violet en dégradé, éclair blanc en contour. Rendu en PNG 1024 puis `npx tauri icon`. -->
+<html><head><style>html,body{margin:0;background:transparent}svg{display:block}</style></head><body>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#2a0d16"/>
-      <stop offset="0.55" stop-color="#12070b"/>
-      <stop offset="1" stop-color="#060608"/>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7a5cf5"/>
+      <stop offset="1" stop-color="#3b2b7a"/>
     </linearGradient>
-    <radialGradient id="halo" cx="0.5" cy="0.52" r="0.48">
-      <stop offset="0" stop-color="#ff2d55" stop-opacity="0.55"/>
-      <stop offset="0.6" stop-color="#ff2d55" stop-opacity="0.12"/>
-      <stop offset="1" stop-color="#ff2d55" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="bolt" x1="0.2" y1="0" x2="0.8" y2="1">
-      <stop offset="0" stop-color="#ff7a8f"/>
-      <stop offset="0.45" stop-color="#ff2d55"/>
-      <stop offset="1" stop-color="#d1123a"/>
-    </linearGradient>
-    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#ff4d6d" stop-opacity="0.9"/>
-      <stop offset="1" stop-color="#ff2d55" stop-opacity="0.15"/>
-    </linearGradient>
-    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%" filterUnits="objectBoundingBox">
-      <feGaussianBlur stdDeviation="22" result="b"/>
-      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-    </filter>
-    <filter id="glowb" x="-40%" y="-40%" width="180%" height="180%">
-      <feGaussianBlur stdDeviation="0.9" result="b"/>
-      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-    </filter>
-    <clipPath id="sq"><rect x="40" y="40" width="944" height="944" rx="216"/></clipPath>
   </defs>
-  <!-- carré arrondi sombre -->
-  <rect x="40" y="40" width="944" height="944" rx="216" fill="url(#bg)"/>
-  <rect x="40" y="40" width="944" height="944" rx="216" fill="url(#halo)"/>
-  <rect x="52" y="52" width="920" height="920" rx="204" fill="none" stroke="url(#rim)" stroke-width="20"/>
-  <!-- éclair (même forme que dans l'appli), en néon -->
-  <g transform="translate(500 530) scale(34) translate(-11.5 -12)" filter="url(#glowb)">
-    <path d="M13 2.5 5 13.5h6l-1 8 8-11h-6z" fill="url(#bolt)" stroke="#ffd0d8" stroke-width="0.28" stroke-linejoin="round"/>
+  <rect x="40" y="40" width="944" height="944" rx="185" fill="url(#g)"/>
+  <g transform="translate(512 512) scale(17.5) translate(-12 -12)" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>
   </g>
-  <!-- point d'enregistrement -->
-  <circle cx="796" cy="228" r="70" fill="#ff2d55" filter="url(#glow)"/>
-  <circle cx="796" cy="228" r="70" fill="none" stroke="#ffd0d8" stroke-width="8" stroke-opacity="0.8"/>
-</svg>
-</body></html>
+</svg></body></html>

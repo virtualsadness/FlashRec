@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::config::Config;
 use crate::recorder::Recorder;
 
-const LOGO: &str = "https://raw.githubusercontent.com/virtualsadness/FlashRec-releases/main/logo.png";
+const LOGO: &str = "https://raw.githubusercontent.com/virtualsadness/FlashRec-releases/main/logo-v2.png";
 const PAGE: &str = "https://github.com/virtualsadness/FlashRec-releases/releases/latest";
 
 fn frame(f: &mut File, op: u32, body: &Value) -> std::io::Result<Value> {
