@@ -8,6 +8,7 @@ const P: Record<string, string> = {
   star: '<path d="m12 4.5 2.3 4.7 5.2.75-3.75 3.65.9 5.15L12 16.3l-4.65 2.45.9-5.15L4.5 9.95l5.2-.75z"/>',
   starfill: '<path d="m12 4.5 2.3 4.7 5.2.75-3.75 3.65.9 5.15L12 16.3l-4.65 2.45.9-5.15L4.5 9.95l5.2-.75z" fill="currentColor"/>',
   flag: '<path d="M6 20V4.5M6 5h10l-2 3.5 2 3.5H6"/>',
+  motion: '<path d="M3 8h8M2 12h8M3 16h8"/><circle cx="16" cy="12" r="5"/>',
   slow: '<circle cx="12" cy="13" r="7"/><path d="M12 13l3-3M10 3h4"/>',
   zoom: '<circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5M11 8.5v5M8.5 11h5"/>',
   blur: '<path d="M12 4.5s5.5 6 5.5 9.5a5.5 5.5 0 0 1-11 0c0-3.5 5.5-9.5 5.5-9.5z"/><path d="M9.5 14.5a2.5 2.5 0 0 0 2.5 2.5"/>',

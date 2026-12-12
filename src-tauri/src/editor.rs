@@ -156,6 +156,78 @@ pub struct Effects {
     /// zoom sur son propre passage (sinon celui du ralenti)
     #[serde(default)]
     pub zoom: Option<Passage>,
+    /// flou de mouvement sur un passage
+    #[serde(default)]
+    pub motion: Option<Motion>,
+}
+
+/// Flou de mouvement : entre a et b (secondes du clip), chaque image est mêlée aux précédentes.
+/// `strength` de 0 (aucun) à 1 (toutes les images des 100 dernières ms à parts égales).
+#[derive(Deserialize, Clone, Copy, Debug, Default)]
+pub struct Motion {
+    pub a: f64,
+    pub b: f64,
+    #[serde(default = "half")]
+    pub strength: f64,
+}
+
+impl Motion {
+    pub fn on(&self) -> bool {
+        self.b > self.a && self.strength > 0.005
+    }
+    /// le flou prêt pour une vidéo à `fps` images/s
+    pub fn blur(&self, fps: f64) -> MotionBlur {
+        MotionBlur::new(((0.1 * fps).round() as usize).clamp(2, 8), self.strength.clamp(0.0, 1.0))
+    }
+}
+
+/// Flou de mouvement : moyenne pondérée des n dernières images ; une image plus ancienne de k images
+/// pèse `s^k` (la plus récente compte le plus, la traînée s'estompe ; à s = 1, toutes à parts égales).
+pub struct MotionBlur {
+    n: usize,
+    s: f64,
+    ring: std::collections::VecDeque<Vec<u8>>,
+    acc: Vec<u32>,
+}
+
+impl MotionBlur {
+    pub fn new(n: usize, s: f64) -> Self {
+        MotionBlur { n: n.clamp(1, 12), s, ring: Default::default(), acc: Vec::new() }
+    }
+    pub fn reset(&mut self) {
+        self.ring.clear();
+    }
+    pub fn push(&mut self, px: &[u8]) {
+        if self.ring.front().is_some_and(|f| f.len() != px.len()) {
+            self.ring.clear();
+        }
+        let mut buf = if self.ring.len() >= self.n { self.ring.pop_front().unwrap() } else { vec![0; px.len()] };
+        buf.copy_from_slice(px);
+        self.ring.push_back(buf);
+    }
+    /// écrit l'image floutée dans `out`
+    pub fn render(&mut self, out: &mut [u8]) {
+        let k = self.ring.len();
+        if k < 2 || self.ring[0].len() != out.len() {
+            return;
+        }
+        self.acc.clear();
+        self.acc.resize(out.len(), 0);
+        let mut total = 0u32;
+        for (i, f) in self.ring.iter().enumerate() {
+            let w = (1024.0 * self.s.powi((k - 1 - i) as i32)).round() as u32;
+            if w == 0 {
+                continue;
+            }
+            total += w;
+            for (a, p) in self.acc.iter_mut().zip(f) {
+                *a += w * *p as u32;
+            }
+        }
+        for (o, a) in out.iter_mut().zip(&self.acc) {
+            *o = ((*a + total / 2) / total) as u8;
+        }
+    }
 }
 
 /// Correspondance temps source → temps de la vidéo exportée (le ralenti allonge son passage).
@@ -226,9 +298,13 @@ fn crop_at(fx: Option<&Effects>, t: f64) -> Option<[f64; 4]> {
 }
 
 /// Floute des zones d'une image BGRA (trois flous « boîte » de suite ≈ flou gaussien, assez fort pour rendre un texte illisible).
-pub fn blur_regions(px: &mut [u8], w: u32, h: u32, stride: u32, shown: (u32, u32), regions: &[[f64; 4]]) {
+/// Chaque zone a sa force, de 0 (rien) à 1 (texte illisible).
+pub fn blur_regions(px: &mut [u8], w: u32, h: u32, stride: u32, shown: (u32, u32), regions: &[([f64; 4], f64)]) {
     let (sw, sh) = (shown.0.min(w) as f64, shown.1.min(h) as f64);
-    for r in regions {
+    for (r, force) in regions {
+        if *force <= 0.005 {
+            continue;
+        }
         let x0 = (r[0] * sw).floor().clamp(0.0, sw - 1.0) as usize;
         let y0 = (r[1] * sh).floor().clamp(0.0, sh - 1.0) as usize;
         let x1 = ((r[0] + r[2]) * sw).ceil().clamp(x0 as f64 + 1.0, sw) as usize;
@@ -237,7 +313,7 @@ pub fn blur_regions(px: &mut [u8], w: u32, h: u32, stride: u32, shown: (u32, u32
         if rw < 2 || rh < 2 {
             continue;
         }
-        let rad = ((sw.max(sh) / 90.0) as usize).clamp(4, 40).min(rw.max(rh) / 2).max(1);
+        let rad = (((sw.max(sh) / 90.0).clamp(4.0, 40.0) * force.min(1.0)).round() as usize).min(rw.max(rh) / 2).max(1);
         let st = stride as usize;
         let mut line = vec![0u32; rw.max(rh) * 4];
         for _ in 0..3 {
@@ -490,20 +566,22 @@ fn encode_parts(app: &AppHandle, job: &Job, parts: &[Part], (w, h, fps): (u32, u
     let mut n = 0u32;
     for (part, map) in parts.iter().zip(&maps) {
         let info = part.info;
-        let blur: Vec<([f64; 4], f64, f64)> = part
+        let blur: Vec<([f64; 4], f64, f64, f64)> = part
             .fx
             .map(|f| {
                 f.blur
                     .iter()
                     .filter(|b| b.len() >= 4)
-                    .map(|b| ([b[0], b[1], b[2], b[3]], b.get(4).copied().unwrap_or(f64::MIN), b.get(5).copied().unwrap_or(f64::MAX)))
+                    .map(|b| ([b[0], b[1], b[2], b[3]], b.get(4).copied().unwrap_or(f64::MIN), b.get(5).copied().unwrap_or(f64::MAX), b.get(6).copied().unwrap_or(1.0)))
                     .collect()
             })
             .unwrap_or_default();
+        let motion = part.fx.and_then(|f| f.motion).filter(|m| m.on());
+        let mut mb = motion.map(|m| m.blur(info.fps.max(1.0)));
         let base = last_slot + 1;
         enc.input_bt601(info.bt601);
-        // décodage par la carte graphique si possible (pas avec le flou : il se fait sur les pixels)
-        let gpu_dec = if blur.is_empty() { Reader::open_gpu(part.src, &gpu.dev).ok() } else { None };
+        // décodage par la carte graphique si possible (pas avec les flous : ils se font sur les pixels)
+        let gpu_dec = if blur.is_empty() && motion.is_none() { Reader::open_gpu(part.src, &gpu.dev).ok() } else { None };
         let r = match gpu_dec {
             Some(r) => r,
             None => {
@@ -549,6 +627,15 @@ fn encode_parts(app: &AppHandle, job: &Job, parts: &[Part], (w, h, fps): (u32, u
             if ft >= part.t_out - half {
                 break;
             }
+            // flou de mouvement : chaque image de la source compte, même celles qui ne sont pas gardées
+            let mo_on = motion.is_some_and(|m| ft >= m.a && ft < m.b);
+            if let (Some(mb), Some(f)) = (mb.as_mut(), cpu_frame.as_ref()) {
+                if mo_on {
+                    mb.push(&f.bgra);
+                } else {
+                    mb.reset();
+                }
+            }
             let rel = (ft - part.t_in).max(0.0);
             let slot = base + (map.out(rel) * fps).round() as i64;
             if slot <= last_slot {
@@ -558,7 +645,10 @@ fn encode_parts(app: &AppHandle, job: &Job, parts: &[Part], (w, h, fps): (u32, u
             let first = (last_slot + 1).max(slot - 16);
             enc.crop = crop_at(part.fx, ft);
             if let Some(mut f) = cpu_frame {
-                let now: Vec<[f64; 4]> = blur.iter().filter(|(_, a, b)| ft >= *a && ft < *b).map(|(r, _, _)| *r).collect();
+                if let (true, Some(mb)) = (mo_on, mb.as_mut()) {
+                    mb.render(&mut f.bgra);
+                }
+                let now: Vec<([f64; 4], f64)> = blur.iter().filter(|(_, a, b, _)| ft >= *a && ft < *b).map(|(r, _, _, s)| (*r, *s)).collect();
                 if !now.is_empty() {
                     blur_regions(&mut f.bgra, f.w, f.h, f.w * 4, shown, &now);
                 }
@@ -663,7 +753,8 @@ struct Eta {
 /// Amélioration IA (Real-ESRGAN, modèle vidéo rapide) : chaque image est agrandie ×2 par l'IA, puis réencodée
 /// (jusqu'à 3840 × 2160). Le résultat rejoint la bibliothèque à côté de l'original, relié à lui pour la comparaison.
 #[allow(clippy::too_many_arguments)]
-pub fn ai_enhance(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, t_in: f64, t_out: f64, volumes: &[f64], tool: &Path, root: &Path) -> Result<String, String> {
+#[allow(clippy::too_many_arguments)]
+pub fn ai_enhance(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, t_in: f64, t_out: f64, volumes: &[f64], motion: Option<Motion>, tool: &Path, root: &Path) -> Result<String, String> {
     com();
     let exe = tool.join("realesrgan-ncnn-vulkan.exe");
     if !exe.exists() {
@@ -718,10 +809,13 @@ pub fn ai_enhance(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, t_in
     }
     let half = 0.5 / fps;
     let total = ((t_out - t_in) * fps).max(1.0);
+    // flou de mouvement après l'agrandissement (l'IA travaille sur des images nettes)
+    let motion = motion.filter(|m| m.on());
+    let mut mb = motion.map(|m| m.blur(fps));
     let start = now();
     let clock = std::time::Instant::now();
     let (mut out, mut last_slot, mut done, mut idx, mut ended) = (Vec::new(), -1i64, 0usize, 0u64, false);
-    let mut batch: Vec<(String, i64, i64)> = Vec::new();
+    let mut batch: Vec<(String, i64, i64, f64)> = Vec::new();
     let log = work.join("ia.log");
     progress(app, 1.0, "Amélioration IA…");
     while !ended {
@@ -750,7 +844,7 @@ pub fn ai_enhance(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, t_in
             idx += 1;
             let name = format!("{idx:07}");
             write_bmp(&din.join(format!("{name}.bmp")), &f.bgra, f.w as usize * 4, shown.0, shown.1)?;
-            batch.push((name, first, slot));
+            batch.push((name, first, slot, f.t));
         }
         if batch.is_empty() {
             break;
@@ -766,11 +860,19 @@ pub fn ai_enhance(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, t_in
             }
         })?;
         // 3. encodage des images agrandies
-        for (name, first, slot) in batch.drain(..) {
+        for (name, first, slot, ft) in batch.drain(..) {
             let p = dout.join(format!("{name}.png"));
-            let (px, w, h) = crate::native::image::load_bgra(&p).map_err(|x| format!("image IA : {x}"))?;
+            let (mut px, w, h) = crate::native::image::load_bgra(&p).map_err(|x| format!("image IA : {x}"))?;
             if (w, h) != (w2, h2) {
                 return Err(format!("image IA de taille inattendue ({w} × {h})"));
+            }
+            if let Some(mb) = mb.as_mut() {
+                if motion.is_some_and(|m| ft >= m.a && ft < m.b) {
+                    mb.push(&px);
+                    mb.render(&mut px);
+                } else {
+                    mb.reset();
+                }
             }
             unsafe {
                 gpu.ctx.UpdateSubresource(&tex, 0, None, px.as_ptr() as _, w * 4, 0);

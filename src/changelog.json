@@ -1,5 +1,15 @@
 [
   {
+    "version": "2.2.6",
+    "date": "2026-12-12",
+    "title": "Flou de mouvement et réglages précis des effets",
+    "items": [
+      "Nouvel effet « Mouvement » : un flou de mouvement réglable de 0 à 100 %, aussi avec l'amélioration IA",
+      "Chaque effet se règle avec un curseur : force du flou, force du zoom, vitesse du ralenti",
+      "L'aperçu suit en direct pendant qu'on règle"
+    ]
+  },
+  {
     "version": "2.2.5",
     "date": "2026-12-12",
     "title": "Correctif : le bouton Amélioration IA fonctionne",

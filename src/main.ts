@@ -860,6 +860,33 @@ async function selftest() {
       await invoke("selftest_log", { msg: `fenêtre : ${document.querySelector(".modal h2, .modal .title, .modal b")?.textContent} | ${document.querySelector(".modal")?.textContent?.slice(0, 160)}` });
       return;
     }
+    if (arg === "aimb") {
+      const root = await invoke<string>("clips_dir");
+      try {
+        const out = await invoke<string>("ai_enhance", { path: root + "\\cod.mp4", tIn: 1.5, tOut: 3, volumes: [1], motion: { a: 0, b: 6, ms: 83 } });
+        await invoke("selftest_log", { msg: `SORTIE ${out}` });
+      } catch (e) { await invoke("selftest_log", { msg: `SORTIE erreur ${e}` }); }
+      return;
+    }
+    if (arg.startsWith("fxs:")) {
+      // fxs:<effet>:<valeur> — vraie tuile, vrai curseur, puis capture
+      const [, kind, val] = arg.split(":");
+      const root = await invoke<string>("clips_dir");
+      openEditor(root + "\\cod.mp4"); go("editor");
+      const edOf = (await import("./editor"))._ed;
+      for (let i = 0; i < 100 && !(edOf()?.info); i++) await new Promise((r) => setTimeout(r, 100));
+      const e = edOf();
+      e.video.currentTime = 1.6;
+      await new Promise((r) => setTimeout(r, 400));
+      document.querySelector<HTMLButtonElement>(`.fx-tile[data-add="${kind}"]`)!.click();
+      await new Promise((r) => setTimeout(r, 300));
+      const r = document.querySelector<HTMLInputElement>("#fx-props .fxslide input")!;
+      r.value = val; r.dispatchEvent(new Event("input")); r.dispatchEvent(new Event("change"));
+      if (kind === "motion") { await e.video.play(); await new Promise((r) => setTimeout(r, 700)); e.video.pause(); }
+      await new Promise((r) => setTimeout(r, 500));
+      await invoke("selftest_log", { msg: `${kind} : affiché « ${document.querySelector("#fx-props .fxval")?.textContent} » | blocs : ${e.blocks().map((b: any) => b.label).join(", ")} | export : ${JSON.stringify(e.settings("hq").effects)}` });
+      return;
+    }
     if (arg === "recipelib") {
       go("clips");
       await new Promise((r) => setTimeout(r, 600));

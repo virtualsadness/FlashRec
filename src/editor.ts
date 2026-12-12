@@ -10,15 +10,20 @@ type Info = { duration: number; width: number; height: number; fps: number; trac
 type Plan = { mode: string; dur: number; text: string };
 type TrackState = { vol: number; muted: boolean };
 /** Zone floue : x, y, largeur, hauteur (0 à 1), puis début et fin en secondes du clip. */
-type Box = [number, number, number, number, number, number];
+/** Zone floue : x, y, largeur, hauteur (0 à 1), début, fin (s), force (0 à 1, 1 = texte illisible). */
+type Box = [number, number, number, number, number, number, number];
 type Slow = { a: number; b: number; k: number };
 type Zoom = { a: number; b: number; z: number; cx: number; cy: number };
+type Motion = { a: number; b: number; strength: number };
 /** Effets : zones floues, un ralenti et un zoom, chacun avec son début et sa fin (blocs sur la frise). */
-type Fx = { blur: Box[]; slow: Slow | null; zoom: Zoom | null };
-type Sel = { kind: "blur"; i: number } | { kind: "slow" } | { kind: "zoom" } | null;
-type Blk = { kind: "blur" | "slow" | "zoom"; i: number; a: number; b: number; label: string; color: string };
-const noFx = (): Fx => ({ blur: [], slow: null, zoom: null });
-const copyFx = (f: Fx): Fx => ({ blur: f.blur.map((b) => [...b] as Box), slow: f.slow && { ...f.slow }, zoom: f.zoom && { ...f.zoom } });
+type Fx = { blur: Box[]; slow: Slow | null; zoom: Zoom | null; motion: Motion | null };
+type One = "slow" | "zoom" | "motion";
+type Sel = { kind: "blur"; i: number } | { kind: One } | null;
+type Blk = { kind: "blur" | One; i: number; a: number; b: number; label: string; color: string };
+const noFx = (): Fx => ({ blur: [], slow: null, zoom: null, motion: null });
+const copyFx = (f: Fx): Fx => ({ blur: f.blur.map((b) => [...b] as Box), slow: f.slow && { ...f.slow }, zoom: f.zoom && { ...f.zoom }, motion: f.motion && { ...f.motion } });
+const pctOf = (v: number) => `${Math.round(v * 100)} %`;
+const fmtX2 = (v: number) => "×" + v.toFixed(2).replace(/0$/, "").replace(".", ",");
 const FX_ROW = 22;
 type Snap = { tin: number; tout: number; tracks: TrackState[]; fx: Fx };
 const fmtX = (v: number) => "×" + String(v).replace(".", ",");
@@ -246,7 +251,7 @@ class Editor {
             </div>
             <button class="btn primary" id="ed-save" title="Enregistrer la découpe et les réglages de son dans le clip (Ctrl+S)" disabled>${icon("check", 16)}<span>Sauvegarder</span></button>
           </div>
-          <div class="ed-video" id="ed-vbox"><div class="ed-stage" id="ed-stage"><video id="ed-video" preload="auto" muted playsinline></video><div class="ed-ov" id="ed-ov"></div></div>
+          <div class="ed-video" id="ed-vbox"><div class="ed-stage" id="ed-stage"><video id="ed-video" preload="auto" muted playsinline></video><canvas class="ed-mb" id="ed-mb"></canvas><div class="ed-ov" id="ed-ov"></div></div>
             <div class="fs-bar">
               <button class="playbtn" id="fs-play" title="Lecture / pause (Espace)">${icon("play", 20)}</button>
               <span class="ed-time" id="fs-time"></span>
@@ -322,6 +327,7 @@ class Editor {
               <button class="fx-tile" data-add="blur">${icon("blur", 20)}<span>Flou</span></button>
               <button class="fx-tile" data-add="slow">${icon("slow", 20)}<span>Ralenti</span></button>
               <button class="fx-tile" data-add="zoom">${icon("zoom", 20)}<span>Zoom</span></button>
+              <button class="fx-tile" data-add="motion">${icon("motion", 20)}<span>Mouvement</span></button>
             </div>
             <div id="fx-props"></div>
           </div>
@@ -358,7 +364,7 @@ class Editor {
         this.commit(); this.fxChanged();
       } else if (this.sel) { this.sel = null; this.fxChanged(); }
     };
-    this.root.querySelectorAll<HTMLElement>(".fx-tile").forEach((b) => (b.onclick = () => this.addFx(b.dataset.add as "blur" | "slow" | "zoom")));
+    this.root.querySelectorAll<HTMLElement>(".fx-tile").forEach((b) => (b.onclick = () => this.addFx(b.dataset.add as "blur" | One)));
     $("#tl-zin").onclick = () => this.zoomTl(1.6);
     $("#tl-zout").onclick = () => this.zoomTl(1 / 1.6);
     new ResizeObserver(() => this.layoutOverlay()).observe($("#ed-vbox"));
@@ -417,7 +423,8 @@ class Editor {
     this.video.ontimeupdate = () => this.onPos();
     this.video.onplay = () => { $("#ed-play").innerHTML = $("#fs-play").innerHTML = icon("pause", 20); this.wakeBar(); this.syncAudio(true); this.tick(); };
     this.video.onpause = () => { $("#ed-play").innerHTML = $("#fs-play").innerHTML = icon("play", 20); this.wakeBar(); this.stopAudio(); this.draw(); };
-    this.video.onseeked = () => { if (!this.video.paused) this.syncAudio(true); this.onPos(); };
+    this.video.onseeked = () => { if (!this.video.paused) this.syncAudio(true); this.mbFresh = true; this.onPos(); };
+    if ("requestVideoFrameCallback" in this.video) this.video.requestVideoFrameCallback(this.mbTick);
     this.video.onloadeddata = () => this.onPos();
     this.timers.push(window.setInterval(() => this.syncAudio(false), 150));
 
@@ -435,23 +442,25 @@ class Editor {
   /** Les effets sous forme de blocs, un par ligne au-dessus des images. */
   blocks(): Blk[] {
     const f = this.fx, out: Blk[] = [];
-    if (f.slow) out.push({ kind: "slow", i: 0, a: f.slow.a, b: f.slow.b, label: `${tr("Ralenti") ?? "Ralenti"} ${fmtX(f.slow.k)}`, color: "#ff9f1a" });
-    if (f.zoom) out.push({ kind: "zoom", i: 0, a: f.zoom.a, b: f.zoom.b, label: `${tr("Zoom") ?? "Zoom"} ${fmtX(f.zoom.z)}`, color: "#b46bff" });
-    f.blur.forEach((b, i) => out.push({ kind: "blur", i, a: b[4], b: b[5], label: `${tr("Flou") ?? "Flou"} ${i + 1}`, color: "#3d9bff" }));
+    if (f.slow) out.push({ kind: "slow", i: 0, a: f.slow.a, b: f.slow.b, label: `${tr("Ralenti") ?? "Ralenti"} ${fmtX2(f.slow.k)}`, color: "#ff9f1a" });
+    if (f.zoom) out.push({ kind: "zoom", i: 0, a: f.zoom.a, b: f.zoom.b, label: `${tr("Zoom") ?? "Zoom"} ${fmtX(Math.round(f.zoom.z * 10) / 10)}`, color: "#b46bff" });
+    if (f.motion) out.push({ kind: "motion", i: 0, a: f.motion.a, b: f.motion.b, label: `${tr("Mouvement") ?? "Mouvement"} ${pctOf(f.motion.strength)}`, color: "#1fc7a2" });
+    f.blur.forEach((b, i) => out.push({ kind: "blur", i, a: b[4], b: b[5], label: `${tr("Flou") ?? "Flou"} ${i + 1} · ${pctOf(b[6] ?? 1)}`, color: "#3d9bff" }));
     return out;
   }
 
   isSel(k: string, i = 0) { const s = this.sel; return !!s && s.kind === k && (s.kind !== "blur" || s.i === i); }
 
   /** Un nouvel effet arrive à la tête de lecture, choisi, prêt à être ajusté. */
-  addFx(kind: "blur" | "slow" | "zoom") {
+  addFx(kind: "blur" | One) {
     const len = kind === "blur" ? 3 : 2;
     let a = Math.max(this.tin, Math.min(this.video.currentTime, this.tout - 0.5));
     const b = Math.min(this.dur, a + len);
     a = Math.max(0, Math.min(a, b - 0.3));
     if (kind === "slow") { if (!this.fx.slow) this.fx.slow = { a, b, k: 0.5 }; this.sel = { kind }; }
     else if (kind === "zoom") { if (!this.fx.zoom) this.fx.zoom = { a, b, z: 2, cx: 0.5, cy: 0.5 }; this.sel = { kind }; }
-    else { this.fx.blur.push([0.35, 0.35, 0.3, 0.25, a, b]); this.sel = { kind, i: this.fx.blur.length - 1 }; }
+    else if (kind === "motion") { if (!this.fx.motion) this.fx.motion = { a: this.tin, b: this.tout, strength: 0.5 }; this.sel = { kind }; }
+    else { this.fx.blur.push([0.35, 0.35, 0.3, 0.25, a, b, 1]); this.sel = { kind, i: this.fx.blur.length - 1 }; }
     this.video.pause();
     this.commit(); this.fxChanged();
   }
@@ -473,7 +482,16 @@ class Editor {
     if (s?.kind === "blur" && !f.blur[s.i]) this.sel = null;
     if (s && s.kind !== "blur" && !f[s.kind]) this.sel = null;
     this.root.querySelectorAll<HTMLElement>(".fx-tile").forEach((t) => t.classList.toggle("on", !!this.sel && this.sel.kind === t.dataset.add));
-    const seg = (vals: [number, string][], cur: number) => `<div class="seg">${vals.map(([v, l]) => `<button data-v="${v}" class="${v === cur ? "on" : ""}">${l}</button>`).join("")}</div>`;
+    // réglage précis : un curseur et sa valeur ; l'aperçu suit pendant qu'on le tire
+    const slider = (min: number, max: number, step: number, val: number, show: (v: number) => string, ends: [string, string]) =>
+      `<div class="fxslide"><input type="range" min="${min}" max="${max}" step="${step}" value="${val}"><b class="fxval">${show(val)}</b></div>
+       <div class="fxends small"><span>${ends[0]}</span><span>${ends[1]}</span></div>`;
+    const wire = (show: (v: number) => string, set: (v: number) => void) => {
+      const r = box.querySelector<HTMLInputElement>(".fxslide input"), out = box.querySelector<HTMLElement>(".fxval");
+      if (!r || !out) return;
+      r.oninput = () => { const v = Number(r.value); set(v); out.textContent = show(v); this.livePreview(); };
+      r.onchange = () => { this.commit(); this.fxChanged(); };
+    };
     const del = `<button class="btn" id="fx-del" style="margin:0">${icon("trash", 16)}<span>Enlever</span></button>`;
     const range = (a: number, b: number) => `<span class="small">${fmtTime(a)} → ${fmtTime(b)}</span>`;
     const cur = this.sel;
@@ -483,20 +501,35 @@ class Editor {
         : "<span>Ajoute un effet : il apparaît sur la frise, à la tête de lecture. Glisse-le pour le déplacer, tire ses bords pour changer sa durée.</span>"}</div>`;
     } else if (cur.kind === "slow") {
       const v = f.slow!;
+      const show = (k: number) => `${fmtX2(k)} · ${Math.round(k * 100)} %`;
       box.innerHTML = `<div class="fx-head"><b>${icon("slow", 16)}<span>Ralenti</span></b>${range(v.a, v.b)}</div>
-        <div class="fxrow">${seg([[0.75, "×0,75"], [0.5, "×0,5"], [0.25, "×0,25"]], v.k)}</div>
+        <div class="small">Vitesse du passage</div>
+        ${slider(0.1, 0.95, 0.05, v.k, show, ["Très lent", "Presque normal"])}
         <div class="small">Le son de ce passage est ralenti aussi.</div><div class="fxrow">${del}</div>`;
-      box.querySelectorAll<HTMLElement>(".seg button").forEach((b) => (b.onclick = () => { v.k = Number(b.dataset.v); this.commit(); this.fxChanged(); }));
+      wire(show, (k) => (v.k = k));
     } else if (cur.kind === "zoom") {
       const v = f.zoom!;
+      const show = (z: number) => fmtX(Math.round(z * 10) / 10);
       box.innerHTML = `<div class="fx-head"><b>${icon("zoom", 16)}<span>Zoom</span></b>${range(v.a, v.b)}</div>
-        <div class="fxrow">${seg([[1.5, "×1,5"], [2, "×2"], [3, "×3"]], v.z)}</div>
+        <div class="small">Force du zoom</div>
+        ${slider(1.1, 4, 0.1, v.z, show, ["Léger", "Très proche"])}
         <div class="small">Clique sur la vidéo pour choisir le centre du zoom.</div><div class="fxrow">${del}</div>`;
-      box.querySelectorAll<HTMLElement>(".seg button").forEach((b) => (b.onclick = () => { v.z = Number(b.dataset.v); this.commit(); this.fxChanged(); }));
-    } else {
+      wire(show, (z) => (v.z = z));
+    } else if (cur.kind === "motion") {
+      const v = f.motion!;
+      box.innerHTML = `<div class="fx-head"><b>${icon("motion", 16)}<span>Flou de mouvement</span></b>${range(v.a, v.b)}</div>
+        <div class="small">Force du flou</div>
+        ${slider(0, 1, 0.01, v.strength, pctOf, ["0 %", "100 %"])}
+        <div class="small"><span>Lisse les mouvements rapides et les saccades, comme une vraie caméra.</span>
+        <span>Avec l'amélioration IA, il est ajouté après l'agrandissement.</span></div><div class="fxrow">${del}</div>`;
+      wire(pctOf, (s) => { v.strength = s; this.mbFresh = true; });
+    } else if (cur.kind === "blur") {
       const v = f.blur[cur.i];
       box.innerHTML = `<div class="fx-head"><b>${icon("blur", 16)}<span>Flou</span> ${cur.i + 1}</b>${range(v[4], v[5])}</div>
+        <div class="small">Force du flou</div>
+        ${slider(0, 1, 0.01, v[6] ?? 1, pctOf, ["Léger", "Illisible"])}
         <div class="small">Déplace la zone sur la vidéo, tire son coin pour changer sa taille.</div><div class="fxrow">${del}</div>`;
+      wire(pctOf, (s) => (v[6] = s));
     }
     box.querySelector<HTMLElement>("#fx-del")?.addEventListener("click", () => this.deleteSel());
     this.layoutTl();
@@ -568,6 +601,14 @@ class Editor {
     this.blurVisibility();
   }
 
+  /** Pendant qu'on tire un curseur : l'aperçu et la frise suivent, sans tout reconstruire. */
+  livePreview() {
+    this.blurVisibility();
+    this.applyPreview();
+    this.mbDraw(true);
+    this.draw();
+  }
+
   /** Aperçu en direct : zoom (départ et fin en douceur) et ralenti pendant leur bloc. */
   applyPreview() {
     const st = this.root.querySelector("#ed-stage") as HTMLElement | null, ov = this.root.querySelector("#ed-ov") as HTMLElement | null;
@@ -587,6 +628,30 @@ class Editor {
     st.classList.toggle("zoomed", z > 1.005);
     const rate = sl && t >= sl.a && t <= sl.b ? sl.k : 1;
     if (this.video.playbackRate !== rate) this.video.playbackRate = rate;
+    this.mbDraw();
+  }
+
+  // Aperçu du flou de mouvement : chaque nouvelle image se mêle aux précédentes sur un calque.
+  mbFresh = true;
+  mbTick = () => {
+    if (this.closed || !this.video) return;
+    this.mbDraw(true);
+    this.video.requestVideoFrameCallback(this.mbTick);
+  };
+  mbDraw(frame = false) {
+    const cv = this.root.querySelector<HTMLCanvasElement>("#ed-mb"), v = this.video, m = this.fx.motion;
+    if (!cv || !v) return;
+    const on = !!m && v.currentTime >= m.a && v.currentTime < m.b && v.videoWidth > 0;
+    if (!on) { if (cv.style.display !== "none") cv.style.display = "none"; this.mbFresh = true; return; }
+    if (!frame && !this.mbFresh) return;
+    if (cv.width !== v.videoWidth || cv.height !== v.videoHeight) { cv.width = v.videoWidth; cv.height = v.videoHeight; this.mbFresh = true; }
+    const n = Math.max(2, Math.min(8, Math.round(0.1 * (this.info?.fps || 60))));
+    const g = cv.getContext("2d")!;
+    g.globalAlpha = this.mbFresh ? 1 : Math.max(1 / n, 1 - m!.strength);
+    g.drawImage(v, 0, 0, cv.width, cv.height);
+    g.globalAlpha = 1;
+    this.mbFresh = false;
+    cv.style.display = "block";
   }
 
   /** Une zone floue n'est floutée sur l'aperçu que pendant son bloc (la zone choisie reste visible). */
@@ -595,6 +660,7 @@ class Editor {
     this.root.querySelectorAll<HTMLElement>("#ed-ov .fx-box[data-i]").forEach((d) => {
       const b = this.fx.blur[Number(d.dataset.i)];
       d.classList.toggle("off", !b || t < b[4] || t >= b[5]);
+      if (b) d.style.setProperty("--bl", `${(14 * (b[6] ?? 1)).toFixed(1)}px`);
     });
   }
 
@@ -619,9 +685,10 @@ class Editor {
     });
     const e = r.effects ?? {};
     this.fx = {
-      blur: (e.blur ?? []).map((b: number[]) => [...b] as Box),
+      blur: (e.blur ?? []).map((b: number[]) => [b[0], b[1], b[2], b[3], b[4] ?? 0, b[5] ?? 1e9, b[6] ?? 1] as Box),
       slow: e.passage ? { a: e.passage.a, b: e.passage.b, k: e.passage.speed ?? 0.5 } : null,
       zoom: e.zoom ? { a: e.zoom.a, b: e.zoom.b, z: e.zoom.zoom ?? 2, cx: e.zoom.cx ?? 0.5, cy: e.zoom.cy ?? 0.5 } : null,
+      motion: e.motion ? { a: e.motion.a, b: e.motion.b, strength: e.motion.strength ?? 0.5 } : null,
     } as Fx;
   }
 
@@ -629,7 +696,7 @@ class Editor {
     return { t_in: this.tin, t_out: this.tout, volumes: this.names.map((_, i) => this.vol(i)), effects: this.settings("hq").effects };
   }
 
-  hasFx() { return this.fx.blur.length > 0 || !!this.fx.slow || !!this.fx.zoom; }
+  hasFx() { return this.fx.blur.length > 0 || !!this.fx.slow || !!this.fx.zoom || !!this.fx.motion; }
 
   header() {
     const i = this.info;
@@ -836,12 +903,14 @@ class Editor {
     const f = this.fx;
     if (kind === "slow") return [f.slow!.a, f.slow!.b];
     if (kind === "zoom") return [f.zoom!.a, f.zoom!.b];
+    if (kind === "motion") return [f.motion!.a, f.motion!.b];
     return [f.blur[i][4], f.blur[i][5]];
   }
   setSpan(kind: string, i: number, a: number, b: number) {
     const f = this.fx;
     if (kind === "slow") { f.slow!.a = a; f.slow!.b = b; }
     else if (kind === "zoom") { f.zoom!.a = a; f.zoom!.b = b; }
+    else if (kind === "motion") { f.motion!.a = a; f.motion!.b = b; }
     else { f.blur[i][4] = a; f.blur[i][5] = b; }
   }
 
@@ -852,7 +921,7 @@ class Editor {
     if (h && h.kind !== "in" && h.kind !== "out") {
       // bloc d'effet : le choisir, puis le déplacer ou l'étirer
       this.video.pause();
-      this.sel = h.kind === "blur" ? { kind: "blur", i: h.i } : { kind: h.kind as "slow" | "zoom" };
+      this.sel = h.kind === "blur" ? { kind: "blur", i: h.i } : { kind: h.kind as One };
       const [a, b] = this.span(h.kind, h.i);
       this.tlDrag = { ...h, off: this.x2t(x) - a, len: b - a };
       this.fxChanged();
@@ -1090,6 +1159,7 @@ class Editor {
         blur: this.fx.blur,
         passage: this.fx.slow ? { a: this.fx.slow.a, b: this.fx.slow.b, speed: this.fx.slow.k, zoom: 1 } : null,
         zoom: this.fx.zoom ? { a: this.fx.zoom.a, b: this.fx.zoom.b, speed: 1, zoom: this.fx.zoom.z, cx: this.fx.zoom.cx, cy: this.fx.zoom.cy } : null,
+        motion: this.fx.motion ? { ...this.fx.motion } : null,
       },
     };
   }
@@ -1149,6 +1219,7 @@ class Editor {
     const c = await dialog("Amélioration IA",
       `<span>L'IA redessine chaque image de la sélection et l'agrandit en 4K : texte, pseudos et détails deviennent plus nets.</span><br><br>
        <span>Durée estimée sur ton PC :</span> <b>${fmtMin(this.aiSecs())}</b><br><br>
+       ${this.fx.motion ? "<span>Le flou de mouvement de la frise est ajouté après l'agrandissement.</span><br><br>" : ""}
        <span>Le clip d'origine ne change pas : la version améliorée est ajoutée à côté.</span><br>
        <span>Évite de jouer pendant ce temps : la carte graphique travaille à fond.</span>`,
       [["cancel", "Annuler"], ["go", "Lancer l'amélioration", true]]);
@@ -1158,7 +1229,7 @@ class Editor {
     this.setBusy(true, "Amélioration IA…");
     const un = await listen<{ secs: number }>("job-eta", (e) => (this.etaSecs = e.payload.secs));
     try {
-      const out = await invoke<string>("ai_enhance", { path: this.path, tIn: this.tin, tOut: this.tout, volumes: this.names.map((_, i) => this.vol(i)) });
+      const out = await invoke<string>("ai_enhance", { path: this.path, tIn: this.tin, tOut: this.tout, volumes: this.names.map((_, i) => this.vol(i)), motion: this.fx.motion ? { ...this.fx.motion } : null });
       un();
       this.etaSecs = -1;
       ctx.onChanged();

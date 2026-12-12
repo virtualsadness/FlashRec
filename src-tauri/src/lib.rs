@@ -298,14 +298,14 @@ fn clip_dependents(core: State<Core>, path: String) -> Vec<String> {
 
 /// Amélioration IA (Real-ESRGAN) de la sélection : nouvelle vidéo à côté de l'original.
 #[tauri::command(async)]
-fn ai_enhance(app: AppHandle, core: State<Core>, path: String, t_in: f64, t_out: f64, volumes: Vec<f64>) -> Result<String, String> {
+fn ai_enhance(app: AppHandle, core: State<Core>, path: String, t_in: f64, t_out: f64, volumes: Vec<f64>, motion: Option<editor::Motion>) -> Result<String, String> {
     let job = start_job(&core)?;
     let p = std::path::Path::new(&path);
     let r = app
         .path()
         .resource_dir()
         .map_err(|e| e.to_string())
-        .and_then(|res| editor::media_info(p).and_then(|info| editor::ai_enhance(&app, &job, p, &info, t_in, t_out, &volumes, &res.join("realesrgan"), &core.cfg.clips_dir())));
+        .and_then(|res| editor::media_info(p).and_then(|info| editor::ai_enhance(&app, &job, p, &info, t_in, t_out, &volumes, motion, &res.join("realesrgan"), &core.cfg.clips_dir())));
     *core.job.lock().unwrap() = None;
     r
 }
@@ -771,7 +771,11 @@ pub fn run() {
                             let s = editor::ExportSettings {
                                 preset: if a.get(6).is_some() { "custom".into() } else { "discord".into() }, t_in: num(1), t_out: num(2), volumes: vec![1.0; info.tracks.len()], target_mb: num(3),
                                 height: a.get(6).and_then(|x| x.parse::<u32>().ok()), fps: None, priority: a.get(4).unwrap_or(&"sharp").to_string(), sharpen: a.get(7) == Some(&"sharp"), codec: a.get(5).unwrap_or(&"h264").to_string(), cq: 16,
-                                effects: Default::default(),
+                                effects: editor::Effects {
+                                    motion: a.get(8).and_then(|x| x.parse::<f64>().ok()).filter(|m| *m > 0.0).map(|p| editor::Motion { a: num(1), b: num(2), strength: p / 100.0 }),
+                                    blur: a.get(9).and_then(|x| x.parse::<f64>().ok()).map(|f| vec![vec![0.3, 0.3, 0.4, 0.4, num(1), num(2), f / 100.0]]).unwrap_or_default(),
+                                    ..Default::default()
+                                },
                             };
                             let t = std::time::Instant::now();
                             let r = editor::export(&app2, &job_fx(), &p, &info, &s, &p.parent().unwrap().join("nvtest"));

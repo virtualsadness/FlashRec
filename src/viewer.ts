@@ -293,6 +293,7 @@ function applyFx() {
     if (!d) return;
     const on = t >= (b[4] ?? 0) && t < (b[5] ?? Infinity);
     d.style.display = on ? "" : "none";
+    d.style.setProperty("--bl", `${(14 * (b[6] ?? 1)).toFixed(1)}px`);
     Object.assign(d.style, { left: `${cx0 + b[0] * cw}px`, top: `${cy0 + b[1] * ch}px`, width: `${b[2] * cw}px`, height: `${b[3] * ch}px` });
   });
 }
