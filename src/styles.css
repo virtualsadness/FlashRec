@@ -1114,3 +1114,50 @@ body[data-theme="glace"] .pf-app { color: #10131a; background: linear-gradient(1
 .pf-since { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: #dbdee1; }
 .pf-foot { display: flex; gap: 8px; margin-top: 12px; }
 .pf-foot .btn { flex: 1; margin: 0; justify-content: center; }
+
+/* ------------------------------------------------------------------ effets de l'éditeur (2.2) */
+.ed-stage { position: absolute; inset: 0; transition: transform .08s linear; will-change: transform; }
+.ed-stage video { width: 100%; height: 100%; object-fit: contain; display: block; }
+.ed-ov { position: absolute; pointer-events: none; }
+.ed-ov.adding { pointer-events: auto; cursor: crosshair; outline: 2px dashed rgba(255, 176, 32, .8); outline-offset: -2px; }
+.fx-box { position: absolute; border: 1.5px dashed rgba(255, 255, 255, .85); border-radius: 4px; backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); background: rgba(0, 0, 0, .12); }
+.fx-box.drawing { border-color: #ffb020; }
+.fx-box.sel { border-color: #5aaaff; border-style: solid; }
+.fx-box.off { backdrop-filter: none; -webkit-backdrop-filter: none; background: none; opacity: .45; }
+.fx-n { position: absolute; left: 4px; top: 2px; font: 700 11px Segoe UI; color: #fff; text-shadow: 0 1px 3px #000; }
+#fx-blurlist { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.fx-zone { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 8px; cursor: pointer; border: 1px solid transparent; }
+.fx-zone:hover { background: rgba(255, 255, 255, .05); }
+.fx-zone.sel { border-color: rgba(90, 170, 255, .6); background: rgba(90, 170, 255, .08); }
+.fx-zone > b { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; background: #5aaaff; color: #fff; font-size: 11px; }
+.fx-zone .small { flex: 1; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.fx-zone { gap: 4px; }
+.fx-zone .txtbtn { padding: 3px 6px; gap: 3px; font-size: 12px; white-space: nowrap; }
+.fx-x { position: absolute; top: -10px; right: -10px; width: 22px; height: 22px; border-radius: 50%; border: none; display: grid; place-items: center;
+  background: #e5484d; color: #fff; pointer-events: auto; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,.4); }
+.ed-stage.zoomed .fx-x, .ed-stage.zoomed .fx-zoomarea { display: none; }
+.fx-zoomarea { position: absolute; border: 2px solid #ffb020; border-radius: 4px; box-shadow: 0 0 0 9999px rgba(0, 0, 0, .35); }
+.ed-fx .fxrow { display: flex; align-items: center; gap: 8px; min-height: 40px; flex-wrap: wrap; }
+.ed-fx .fxrow > label { width: 84px; display: flex; align-items: center; gap: 6px; font-weight: 600; }
+.ed-fx .seg button { height: 28px; padding: 0 9px; }
+.ed-fx #fx-addblur.on { background: #ffb020; color: #1a1200; border-color: #ffb020; }
+.ed-fx .small { margin: 2px 0 4px; }
+.modal textarea, .card textarea { width: 100%; resize: vertical; min-height: 70px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--surface2); color: var(--text); font: inherit; outline: none; }
+.modal textarea:focus { border-color: var(--accent); }
+
+/* galerie : favoris, sélection pour assembler */
+.clip .fav { position: absolute; top: 6px; right: 6px; width: 28px; height: 28px; border-radius: 8px; border: none; display: grid; place-items: center;
+  background: rgba(0, 0, 0, .5); color: #fff; opacity: 0; transition: opacity .15s, transform .12s; cursor: pointer; z-index: 2; }
+.clip:hover .fav, .clip .fav.on { opacity: 1; }
+.clip .fav.on { color: #ffc43d; }
+.clip .fav:active { transform: scale(.9); }
+.clip .pick { position: absolute; inset: 0; display: none; align-items: flex-start; justify-content: flex-start; padding: 8px; z-index: 3; }
+body.picking .clip .pick { display: flex; }
+.clip .pick b { width: 26px; height: 26px; border-radius: 50%; border: 2px solid #fff; display: grid; place-items: center; background: rgba(0,0,0,.45); color: #fff; font-size: 13px; }
+.clip.picked .th { outline: 3px solid var(--accent); outline-offset: -3px; }
+.clip.picked .pick b { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+#pickbar { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); display: none; align-items: center; gap: 12px; padding: 10px 12px 10px 18px;
+  border-radius: 14px; background: var(--surface); border: 1px solid var(--border); box-shadow: 0 12px 40px rgba(0,0,0,.45); z-index: 50; }
+body.picking #pickbar { display: flex; }
+#pickbar .btn { margin: 0; }

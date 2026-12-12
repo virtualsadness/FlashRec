@@ -38,6 +38,11 @@ fn defaults() -> Map<String, Value> {
         "discord_presence": true,
         "discord_status": "",
         "autostart": false,
+        "discord_webhook": "",
+        "auto_clean_days": 0,
+        "stats_optin": null,
+        "stats_install_sent": false,
+        "stats_last_day": "",
         "ffmpeg_path": ""
     });
     v.as_object().unwrap().clone()

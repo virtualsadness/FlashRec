@@ -487,17 +487,24 @@ impl Recorder {
     }
 }
 
+/// Une seule écriture à la fois du fichier des clips.
+pub static INDEX_LOCK: Mutex<()> = Mutex::new(());
+
 /// Petites infos par clip (durée, pistes) : même fichier que FlashRec 1.
 pub fn clip_index_set(path: &Path, duration: f64, tracks: &[String]) {
+    let _g = INDEX_LOCK.lock().unwrap();
     let f = local_dir().join("clips.json");
     let mut data: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&f)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
     let apps: Vec<&String> = tracks.iter().filter(|t| *t != "Micro" && *t != "Son du PC").collect();
-    data.insert(
-        path.file_name().unwrap().to_string_lossy().into(),
-        serde_json::json!({ "duration": duration, "tracks": tracks, "apps": apps }),
-    );
+    let key: String = path.file_name().unwrap().to_string_lossy().into();
+    // garde ce qui a été ajouté au clip (favori)
+    let mut e = data.remove(&key).and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    e.insert("duration".into(), duration.into());
+    e.insert("tracks".into(), serde_json::json!(tracks));
+    e.insert("apps".into(), serde_json::json!(apps));
+    data.insert(key, serde_json::Value::Object(e));
     let _ = std::fs::write(&f, serde_json::to_string(&data).unwrap_or_default());
 }

@@ -7,7 +7,7 @@ import THEMES from "./themes.json";
 import { open as pickDir } from "@tauri-apps/plugin-dialog";
 import { menu } from "./library";
 import { clipsPageHtml, initLibrary, refreshAll, refreshExports } from "./library";
-import { initEditor, openEditor, closeEditor, editorOpen } from "./editor";
+import { initEditor, openEditor, closeEditor, editorOpen, dialog } from "./editor";
 import { initAccount, settingsCardsHtml, aboutPageHtml } from "./account";
 import { capturesPageHtml, initCaptures, refreshCaptures } from "./captures";
 import { watchPageHtml, initViewer, openViewer, stopViewer } from "./viewer";
@@ -329,6 +329,9 @@ function buildPages() {
             <button class="preset" data-mb="500">500 Mo · Nitro</button></div></div>
         <div class="row"><label>Dossier des clips</label><input type="text" id="clipsdir" readonly>
           <button class="btn" id="btn-browse" style="margin:0">Changer…</button></div>
+        <div class="row"><label>Salon Discord</label><input type="text" id="webhook" spellcheck="false" placeholder="Lien du webhook : https://discord.com/api/webhooks/…">
+          <button class="btn" id="btn-wtest" style="margin:0">${icon("send", 16)}<span>Tester</span></button></div>
+        <div class="small" style="margin:-4px 0 6px 164px">Pour envoyer un clip dans le salon de ton staff en un clic. Dans Discord : paramètres du salon → Intégrations → Webhooks → Nouveau webhook → Copier l'URL.</div>
       </div>
       <div class="card">
         <h2>Apparence</h2><div class="sep"></div>
@@ -351,7 +354,13 @@ function buildPages() {
             <span>Bip de confirmation à la sauvegarde</span></label>
           <label class="switch"><input type="checkbox" data-cfg="discord_presence"><span class="track"></span>
             <span>Afficher « Joue à FlashRec » sur mon profil Discord</span></label>
+          <label class="switch"><input type="checkbox" data-cfg="stats_optin"><span class="track"></span>
+            <span>Aider à compter les utilisateurs de FlashRec (anonyme : aucun pseudo, aucun clip, aucune info sur ton PC)</span></label>
         </div>
+        <div class="row" style="margin-top:6px"><label>Nettoyer les vieux clips</label><select id="autoclean">
+          <option value="0">Jamais</option><option value="7">Après 7 jours</option><option value="14">Après 14 jours</option>
+          <option value="30">Après 30 jours</option><option value="60">Après 60 jours</option></select></div>
+        <div class="small" style="margin:-4px 0 0 164px">Ils vont à la corbeille (récupérables). Jamais les favoris ni les clips rangés dans un dossier.</div>
       </div>
     </div>`;
 
@@ -396,6 +405,27 @@ function buildPages() {
       toast("Dossier des clips changé");
     }
   };
+
+  const wh = $<HTMLInputElement>("#webhook");
+  wh.value = cfg.discord_webhook ?? "";
+  wh.onchange = async () => {
+    const v = wh.value.trim();
+    if (v && !/^https:\/\/(ptb\.|canary\.)?discord(app)?\.com\/api\/webhooks\//.test(v)) { toast("Ce lien n'est pas un webhook Discord"); return; }
+    await setCfg("discord_webhook", v);
+    toast(v ? "Salon Discord enregistré" : "Salon Discord retiré");
+  };
+  $("#btn-wtest").onclick = async () => {
+    const v = wh.value.trim();
+    if (!v) { toast("Colle d'abord le lien du webhook"); return; }
+    try {
+      await invoke("send_webhook", { path: null, message: "✅ FlashRec est relié à ce salon : les clips arriveront ici.", url: v });
+      if (v !== cfg.discord_webhook) await setCfg("discord_webhook", v);
+      toast("Message de test envoyé dans le salon");
+    } catch (e) { dialog("Test impossible", String(e), [["ok", "OK", true]]); }
+  };
+  const ac = $<HTMLSelectElement>("#autoclean");
+  ac.value = String(cfg.auto_clean_days ?? 0);
+  ac.onchange = () => setCfg("auto_clean_days", Number(ac.value)).then(() => toast(Number(ac.value) ? "Nettoyage automatique activé" : "Nettoyage automatique désactivé"));
 
   // apparence
   $("#go-perso").onclick = () => go("perso");
@@ -511,12 +541,14 @@ function wireKeycap(b: HTMLButtonElement, key: string) {
       const k = keyName(e);
       if (k === null) return;
       if (k === "") { b.textContent = "Touche non gérée, essaie une autre…"; return; }
-      const other = key === "hotkey" ? "screenshot_hotkey" : "hotkey";
-      if (k.toLowerCase() === String(cfg[other]).toLowerCase()) {
-        toast(`${keyLabel(k)} sert déjà pour ${key === "hotkey" ? "la capture d'écran" : "sauvegarder un clip"}.`);
+      const USE: Record<string, string> = { hotkey: "sauvegarder un clip", screenshot_hotkey: "la capture d'écran" };
+      const other = Object.keys(USE).find((o) => o !== key && k.toLowerCase() === String(cfg[o] ?? "").toLowerCase());
+      if (other) {
+        toast(`${keyLabel(k)} sert déjà pour ${USE[other]}.`);
         return stop();
       }
-      setCfg(key, k).then(() => toast(`Nouvelle touche ${key === "hotkey" ? "clip" : "capture"} : ${keyLabel(k)}`));
+      const WHAT: Record<string, string> = { hotkey: "clip", screenshot_hotkey: "capture" };
+      setCfg(key, k).then(() => toast(`Nouvelle touche ${WHAT[key]} : ${keyLabel(k)}`));
       stop();
     };
     window.addEventListener("keydown", onKey, true);
@@ -611,6 +643,11 @@ window.addEventListener("DOMContentLoaded", async () => {
     if (cfg.open_editor_after_save && !editorOpen()) { openEditor(e.payload.path); go("editor"); }
   });
   listen<string>("clip-failed", (e) => { toast(e.payload, 6000); notify("error", "Clip non sauvegardé", { body: e.payload }); });
+  listen<number>("auto-clean", () => {
+    notify("info", "Vieux clips mis à la corbeille", { body: "Nettoyage automatique (réglable dans Réglages → Comportement). Ils sont récupérables dans la corbeille de Windows." });
+    refreshAll();
+  });
+  askStats();
   listen("screenshot", () => { toast("Capture d'écran enregistrée et copiée (Ctrl+V pour la coller)"); refreshCaptures(); });
   $("#recmenu").onclick = () => openRecMenu();
   updateRecMenu();
@@ -624,6 +661,23 @@ window.addEventListener("DOMContentLoaded", async () => {
 });
 
 // ------------------------------------------------------------------ auto-test (développement)
+/** Une seule fois : demande si l'utilisateur veut bien être compté (anonymement). */
+function askStats() {
+  if (cfg.stats_optin !== null && cfg.stats_optin !== undefined) return;
+  setTimeout(async () => {
+    if (document.querySelector(".modal-bg")) return askStats();
+    const c = await dialog("Aider FlashRec ?",
+      `FlashRec peut signaler qu'il est utilisé, pour savoir combien de personnes s'en servent.<br><br>
+      C'est <b>anonyme</b> : aucun pseudo, aucun clip, aucune info sur ton PC. Juste « une installation de plus » et « utilisé aujourd'hui ».<br><br>
+      Tu peux changer d'avis quand tu veux dans Réglages → Comportement.`,
+      [["no", "Non merci"], ["yes", "Oui, compter mon utilisation", true]]);
+    if (c === "cancel") return;
+    await setCfg("stats_optin", c === "yes");
+    document.querySelectorAll<HTMLInputElement>('input[data-cfg="stats_optin"]').forEach((el) => (el.checked = c === "yes"));
+    toast(c === "yes" ? "Merci !" : "C'est noté, rien ne sera compté");
+  }, 25_000);
+}
+
 async function selftest() {
   const mode = await invoke<string>("selftest_mode");
   if (mode === "fullscreen") return selftestFs();
@@ -637,6 +691,38 @@ async function selftest() {
     setTimeout(() => (document.querySelector("#upd-pill") as HTMLElement)?.click(), 2500);
     setTimeout(() => { document.querySelector("#upd-pop")?.remove(); go("settings"); }, 6000);
     setTimeout(() => go("about"), 9000);
+    return;
+  }
+  if (mode === "fx") {
+    // auto-test 2.2 : ARG editor | lib | settings
+    const arg = await invoke<string>("selftest_mode_arg");
+    await new Promise((r) => setTimeout(r, 1200));
+    if (arg === "settings") {
+      go("settings");
+      await new Promise((r) => setTimeout(r, 300));
+      document.querySelector("#autoclean")?.scrollIntoView({ block: "center" });
+      return;
+    }
+    if (arg === "lib") {
+      const cards = [...document.querySelectorAll<HTMLElement>("#grid .clip")];
+      cards[1]?.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true }));
+      cards[0]?.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true }));
+      return;
+    }
+    const dir = await invoke<string>("clips_dir");
+    const edOf = (await import("./editor"))._ed;
+    try {
+      openEditor(dir + "\\edit\\nouveau.mp4"); go("editor");
+      for (let i = 0; i < 100 && !(edOf()?.info); i++) await new Promise((r) => setTimeout(r, 100));
+    } catch (err) { await invoke("selftest_log", { msg: `ERREUR ${err}` }); }
+    await new Promise((r) => setTimeout(r, 1200));
+    const ed = edOf();
+    ed.fx = { blur: [[0.02, 0.05, 0.3, 0.25, 0.5, 2.5], [0.6, 0.7, 0.3, 0.2, 2, 5]], slow: 0.5, zoom: 2, a: 1.5, b: 4.5, cx: 0.7, cy: 0.6 };
+    ed.commit(); ed.fxChanged();
+    ed.seek(arg === "zoom" ? 3.0 : 0.3);
+    await new Promise((r) => setTimeout(r, 800));
+    const st = document.querySelector<HTMLElement>("#ed-stage")!;
+    await invoke("selftest_log", { msg: `fx : transform=${st.style.transform || "aucun"} rate=${ed.video.playbackRate} boîtes=${document.querySelectorAll(".fx-box").length} estimation=${document.querySelector("#ed-est")?.textContent}` });
     return;
   }
   if (mode === "profile") {

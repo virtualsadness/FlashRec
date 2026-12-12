@@ -1,12 +1,14 @@
 // Bibliothèque : clips, filtres, dossiers, menu clic droit, exports.
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { sendToChannel, dialog, _ed } from "./editor";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { icon } from "./icons";
 import { keyLabel } from "./main";
 
 export type Clip = {
   path: string; name: string; size: number; mtime: number; duration: number;
-  apps: string[]; tracks: string[]; thumb: string;
+  apps: string[]; tracks: string[]; thumb: string; fav: boolean;
 };
 type Folder = { name: string; count: number };
 
@@ -38,6 +40,8 @@ let filter = "Tous";
 let clips: Clip[] = [];
 let exportList: Clip[] = [];
 let dragPath: string | null = null;
+let picked: string[] = []; // clips choisis pour l'assemblage, dans l'ordre
+let picking = false;
 
 // ------------------------------------------------------------------ carte
 function card(c: Clip, exportMode = false): HTMLElement {
@@ -48,7 +52,9 @@ function card(c: Clip, exportMode = false): HTMLElement {
   const sub = relTime(c.mtime) + (c.apps.length && !exportMode ? `  ·  ${c.apps.join(", ")}` : "") + `  ·  ${(c.size / 1e6).toFixed(0)} Mo`;
   el.innerHTML = `
     <div class="th">${c.thumb ? `<img src="${convertFileSrc(c.thumb)}" loading="lazy">` : ""}
-      <div class="play">${icon("play", 20)}</div><span class="dur">${c.duration ? fmtDur(c.duration) : ""}</span></div>
+      <div class="play">${icon("play", 20)}</div><span class="dur">${c.duration ? fmtDur(c.duration) : ""}</span>
+      ${exportMode ? "" : `<button class="fav${c.fav ? " on" : ""}" title="${c.fav ? "Retirer des favoris" : "Favori : jamais supprimé par le nettoyage automatique"}">${icon(c.fav ? "starfill" : "star", 16)}</button>`}
+      <div class="pick"><b></b></div></div>
     <div class="t">${esc(c.name)}</div><div class="s">${esc(sub)}</div>`;
   if (!c.thumb || !c.duration) {
     invoke<[string, number]>("clip_thumb", { path: c.path }).then(([th, d]) => {
@@ -63,13 +69,16 @@ function card(c: Clip, exportMode = false): HTMLElement {
     });
   }
   // un clic : lecture ; double-clic : éditeur (ou copie pour un export)
+  el.querySelector<HTMLElement>(".fav")?.addEventListener("click", (e) => { e.stopPropagation(); toggleFav(c); });
+  el.querySelector<HTMLElement>(".fav")?.addEventListener("dblclick", (e) => e.stopPropagation());
   let clickTimer = 0;
   el.onclick = (e) => {
     if ((e.target as HTMLElement).closest("input")) return;
+    if (!exportMode && (picking || e.ctrlKey)) { togglePick(c.path); return; }
     clearTimeout(clickTimer);
     clickTimer = window.setTimeout(() => ctx.openViewer(c, exportMode ? exportList : clips, el.querySelector(".th") as HTMLElement), 230);
   };
-  el.ondblclick = () => { clearTimeout(clickTimer); exportMode ? copyFile(c.path, "Copié : fais Ctrl+V dans Discord") : ctx.openEditor(c.path); };
+  el.ondblclick = () => { clearTimeout(clickTimer); if (picking) return; exportMode ? copyFile(c.path, "Copié : fais Ctrl+V dans Discord") : ctx.openEditor(c.path); };
   el.oncontextmenu = (e) => { e.preventDefault(); clipMenu(e, c, exportMode); };
   el.ondragstart = (e) => {
     dragPath = c.path;
@@ -79,6 +88,18 @@ function card(c: Clip, exportMode = false): HTMLElement {
   };
   el.ondragend = () => { dragPath = null; document.body.classList.remove("dragging"); };
   return el;
+}
+
+/** Copie le clip pour le coller dans Discord ; trop lourd : l'éditeur le compresse d'abord sous la limite. */
+async function shareDiscord(c: Clip) {
+  const limit = (Number(ctx.cfg().discord_limit_mb) || 10) * 1e6 * 0.98;
+  if (c.size <= limit) return copyFile(c.path, "Copié : fais Ctrl+V dans Discord");
+  ctx.openEditor(c.path);
+  for (let i = 0; i < 150; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    const b = document.querySelector<HTMLButtonElement>("#ed-discord");
+    if (b && _ed()?.info && !b.disabled) { b.click(); return; }
+  }
 }
 
 async function copyFile(path: string, msg = "Copié") {
@@ -113,7 +134,11 @@ function clipMenu(e: MouseEvent, c: Clip, exportMode: boolean) {
   if (!exportMode) {
     items.push(["edit", "Éditer / envoyer", () => ctx.openEditor(c.path)]);
     items.push(["edit", "Renommer", () => renameClip(c)]);
+    items.push([c.fav ? "star" : "starfill", c.fav ? "Retirer des favoris" : "Mettre en favori", () => toggleFav(c)]);
+    items.push(["layers", "Assembler avec d'autres clips…", () => { startPicking(); togglePick(c.path); }]);
   }
+  items.unshift(["discord", "Partager sur Discord (Ctrl+V)", () => shareDiscord(c)]);
+  if (ctx.cfg().discord_webhook) items.push(["send", "Envoyer dans le salon Discord", () => sendToChannel(c.path, ctx.toast)]);
   items.push(["copy", "Copier le fichier", () => copyFile(c.path)]);
   items.push(["folder", "Afficher dans l'explorateur", () => revealItemInDir(c.path)]);
   items.push("-");
@@ -121,6 +146,72 @@ function clipMenu(e: MouseEvent, c: Clip, exportMode: boolean) {
     if (await invoke<boolean>("delete_clip", { path: c.path })) { ctx.toast("Mis à la corbeille"); refreshAll(); }
   }, true]);
   menu(e.clientX, e.clientY, items);
+}
+
+async function toggleFav(c: Clip) {
+  c.fav = !c.fav;
+  await invoke("set_favorite", { path: c.path, on: c.fav });
+  ctx.toast(c.fav ? "Ajouté aux favoris : il ne sera jamais supprimé automatiquement" : "Retiré des favoris");
+  refreshClips();
+}
+
+// ------------------------------------------------------------------ assembler plusieurs clips
+function startPicking() {
+  picking = true;
+  picked = [];
+  document.body.classList.add("picking");
+  updatePicks();
+}
+
+function stopPicking() {
+  picking = false;
+  picked = [];
+  document.body.classList.remove("picking");
+  updatePicks();
+}
+
+function togglePick(path: string) {
+  if (!picking) startPicking();
+  const i = picked.indexOf(path);
+  if (i >= 0) picked.splice(i, 1); else picked.push(path);
+  updatePicks();
+}
+
+function updatePicks() {
+  document.querySelectorAll<HTMLElement>("#grid .clip").forEach((el) => {
+    const i = picked.indexOf(el.dataset.path!);
+    el.classList.toggle("picked", i >= 0);
+    el.querySelector(".pick b")!.textContent = i >= 0 ? String(i + 1) : "";
+  });
+  const bar = document.querySelector<HTMLElement>("#pickbar");
+  if (!bar) return;
+  bar.querySelector<HTMLElement>("#pick-n")!.innerHTML = picked.length < 2
+    ? "<span>Clique sur les clips à assembler, dans l'ordre</span>"
+    : `<b>${picked.length}</b> <span>clips, dans l'ordre des numéros</span>`;
+  bar.querySelector<HTMLButtonElement>("#pick-go")!.disabled = picked.length < 2;
+}
+
+async function runMontage() {
+  if (picked.length < 2) return;
+  const bar = document.querySelector<HTMLElement>("#pickbar")!;
+  const btns = bar.querySelectorAll<HTMLButtonElement>("button");
+  btns.forEach((b) => (b.disabled = true));
+  const label = bar.querySelector<HTMLElement>("#pick-n")!;
+  const un = await listen<{ pct: number; text: string }>("job-progress", (e) => (label.textContent = `${e.payload.text} ${e.payload.pct} %`));
+  try {
+    const out = await invoke<string>("make_montage", { paths: picked });
+    stopPicking();
+    ctx.toast("Montage prêt : il est dans Mes clips");
+    await refreshClips();
+    document.querySelector(`.clip[data-path="${CSS.escape(out)}"]`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+  } catch (e) {
+    if (!String(e).includes("annulé")) dialog("Assemblage impossible", String(e), [["ok", "OK", true]]);
+    updatePicks();
+  } finally {
+    un();
+    btns.forEach((b) => (b.disabled = false));
+    updatePicks();
+  }
 }
 
 function renameClip(c: Clip) {
@@ -276,6 +367,7 @@ export async function refreshClips() {
     : `Aucun clip pour l'instant.<br>En jeu, appuie sur <b>${esc(keyLabel(ctx.cfg().hotkey))}</b> : les dernières secondes arrivent ici.`;
   buildChips();
   applyFilter();
+  updatePicks();
   if (!curFolder) {
     const total = clips.reduce((a, c) => a + c.size, 0);
     document.querySelector("#disk")!.textContent = `${clips.length} clip${clips.length > 1 ? "s" : ""} · ${total >= 1e9 ? (total / 1e9).toFixed(1) + " Go" : Math.round(total / 1e6) + " Mo"}`;
@@ -307,6 +399,9 @@ export function clipsPageHtml() {
       <div id="folders" class="folders"></div>
       <div id="grid" class="grid"></div>
       <div id="clips-empty" class="empty" style="display:none"></div>
+      <div id="pickbar">${icon("layers", 18)}<span id="pick-n"></span>
+        <button class="btn primary" id="pick-go">${icon("layers", 16)}<span>Assembler</span></button>
+        <button class="btn ghost" id="pick-cancel">Annuler</button></div>
     </div>
     <div class="page" id="page-exports">
       <div class="head">
@@ -324,12 +419,18 @@ export function initLibrary(c: Ctx) {
   refreshExports();
   document.querySelector<HTMLInputElement>("#search")!.oninput = applyFilter;
   (document.querySelector("#btn-up") as HTMLElement).onclick = () => openFolder(null);
+  (document.querySelector("#pick-go") as HTMLElement).onclick = runMontage;
+  (document.querySelector("#pick-cancel") as HTMLElement).onclick = async () => {
+    if (document.querySelector<HTMLButtonElement>("#pick-go")!.disabled && picked.length >= 2) await invoke("cancel_job");
+    stopPicking();
+  };
   (document.querySelector("#btn-clipsdir") as HTMLElement).onclick = async () => openPath(await invoke<string>("clips_dir"));
   (document.querySelector("#btn-expdir") as HTMLElement).onclick = async () => {
     const dir = (await invoke<string>("clips_dir")) + "\\Exports";
     openPath(dir).catch(() => ctx.toast("Aucun export pour l'instant."));
   };
   addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && picking) { stopPicking(); return; }
     if (e.key === "Escape" && curFolder && document.querySelector("#page-clips.on")) openFolder(null);
   });
   // mise à jour des « il y a 3 min »

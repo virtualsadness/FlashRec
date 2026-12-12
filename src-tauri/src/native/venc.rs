@@ -223,7 +223,9 @@ impl Conv {
         Ok(())
     }
 
-    fn blt(&mut self, src: &ID3D11Texture2D, slice: u32, sw: u32, sh: u32, target: usize, w: u32, h: u32) -> Result<()> {
+    /// `crop` : partie de la source à garder (x, y, largeur, hauteur, de 0 à 1) — zoom de l'export.
+    #[allow(clippy::too_many_arguments)]
+    fn blt(&mut self, src: &ID3D11Texture2D, slice: u32, sw: u32, sh: u32, target: usize, w: u32, h: u32, crop: Option<[f64; 4]>) -> Result<()> {
         unsafe {
             let key = (src.as_raw() as usize, slice);
             if self.input.as_ref().map(|i| i.0) != Some(key) {
@@ -249,7 +251,15 @@ impl Conv {
             let s = (w as f64 / sw as f64).min(h as f64 / sh as f64);
             let (dw, dh) = ((sw as f64 * s).round() as i32, (sh as f64 * s).round() as i32);
             let (dx, dy) = ((w as i32 - dw) / 2, (h as i32 - dh) / 2);
-            let srect = RECT { left: 0, top: 0, right: sw as i32, bottom: sh as i32 };
+            let srect = match crop {
+                Some([x, y, cw, ch]) => {
+                    let (fw, fh) = (sw as f64, sh as f64);
+                    let l = (x * fw).round().clamp(0.0, fw - 2.0) as i32;
+                    let t = (y * fh).round().clamp(0.0, fh - 2.0) as i32;
+                    RECT { left: l, top: t, right: ((x + cw) * fw).round().clamp(l as f64 + 2.0, fw) as i32, bottom: ((y + ch) * fh).round().clamp(t as f64 + 2.0, fh) as i32 }
+                }
+                None => RECT { left: 0, top: 0, right: sw as i32, bottom: sh as i32 },
+            };
             let drect = RECT { left: dx, top: dy, right: dx + dw, bottom: dy + dh };
             let full = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
             self.vctx.VideoProcessorSetStreamSourceRect(&self.vp, 0, true, Some(&srect));
@@ -292,6 +302,8 @@ pub struct VideoEnc {
     raw: Vec<(i64, Vec<u8>)>,
     /// export : attendre l'encodeur plutôt que sauter des images
     pub wait: bool,
+    /// export : partie de l'image gardée (zoom), de 0 à 1
+    pub crop: Option<[f64; 4]>,
 }
 
 /// Débit visé selon la qualité choisie (bits par pixel et par image).
@@ -435,6 +447,7 @@ impl VideoEnc {
                 dropped: 0,
                 raw: Vec::new(),
                 wait: false,
+                crop: None,
             })
         }
     }
@@ -470,11 +483,11 @@ impl VideoEnc {
                     self.pre = Some((c, tex));
                 }
                 let (c, tex) = self.pre.as_mut().unwrap();
-                c.blt(src, slice, sw, sh, 0, self.w, self.h)?;
+                c.blt(src, slice, sw, sh, 0, self.w, self.h, self.crop)?;
                 let tex = tex.clone();
-                self.conv.blt(&tex, 0, self.w, self.h, i, self.w, self.h)?;
+                self.conv.blt(&tex, 0, self.w, self.h, i, self.w, self.h, None)?;
             } else {
-                self.conv.blt(src, slice, sw, sh, i, self.w, self.h)?;
+                self.conv.blt(src, slice, sw, sh, i, self.w, self.h, self.crop)?;
             }
             let sample = MFCreateSample()?;
             if self.hw {

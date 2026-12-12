@@ -1,5 +1,18 @@
 [
   {
+    "version": "2.2.0",
+    "date": "2026-12-12",
+    "title": "Effets, montage et partage",
+    "items": [
+      "Flou : cache le chat ou un pseudo, avec un début et une fin pour chaque zone",
+      "Ralenti et zoom sur un passage du clip",
+      "Assemble plusieurs clips en un seul montage",
+      "Clic droit sur un clip → Partager sur Discord : il est copié, fais Ctrl+V",
+      "Envoi direct dans le salon Discord de ton staff (facultatif)",
+      "Favoris, et nettoyage automatique des vieux clips (désactivé par défaut)"
+    ]
+  },
+  {
     "version": "2.1.8",
     "date": "2026-12-11",
     "title": "Discord et nouveau logo",

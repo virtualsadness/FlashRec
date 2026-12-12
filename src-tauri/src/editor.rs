@@ -119,6 +119,148 @@ pub struct ExportSettings {
     pub sharpen: bool,
     pub codec: String, // h264 | hevc | av1 (poids libre)
     pub cq: u32,
+    #[serde(default)]
+    pub effects: Effects,
+}
+
+/// Passage mis en valeur à l'export : ralenti (speed < 1) et/ou zoom centré sur (cx, cy).
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Passage {
+    pub a: f64,
+    pub b: f64,
+    pub speed: f64,
+    pub zoom: f64,
+    pub cx: f64,
+    pub cy: f64,
+}
+
+/// Effets de l'export : zones floutées (x, y, largeur, hauteur de 0 à 1, puis début et fin en secondes du clip ;
+/// sans début ni fin, sur tout le clip) et un passage.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Effects {
+    #[serde(default)]
+    pub blur: Vec<Vec<f64>>,
+    #[serde(default)]
+    pub passage: Option<Passage>,
+}
+
+/// Correspondance temps source → temps de la vidéo exportée (le ralenti allonge son passage).
+#[derive(Clone, Copy, Debug)]
+pub struct TimeMap {
+    a: f64,
+    b: f64,
+    k: f64,
+}
+
+impl TimeMap {
+    pub fn new(t_in: f64, t_out: f64, fx: Option<&Effects>) -> Self {
+        let dur = (t_out - t_in).max(0.0);
+        match fx.and_then(|f| f.passage.as_ref()) {
+            Some(p) if p.speed > 0.0 && p.speed < 0.999 => {
+                let a = (p.a - t_in).clamp(0.0, dur);
+                let b = (p.b - t_in).clamp(a, dur);
+                TimeMap { a, b, k: 1.0 / p.speed.clamp(0.1, 1.0) }
+            }
+            _ => TimeMap { a: 0.0, b: 0.0, k: 1.0 },
+        }
+    }
+    /// temps dans l'export pour un temps `rel` compté depuis le début de la sélection
+    pub fn out(&self, rel: f64) -> f64 {
+        if rel <= self.a {
+            rel
+        } else if rel <= self.b {
+            self.a + (rel - self.a) * self.k
+        } else {
+            self.a + (self.b - self.a) * self.k + rel - self.b
+        }
+    }
+    /// l'inverse : quel moment de la source est montré à l'instant `o` de l'export
+    fn inv(&self, o: f64) -> f64 {
+        let a2 = self.a + (self.b - self.a) * self.k;
+        if o <= self.a {
+            o
+        } else if o <= a2 {
+            self.a + (o - self.a) / self.k
+        } else {
+            o - (self.b - self.a) * (self.k - 1.0)
+        }
+    }
+}
+
+impl ExportSettings {
+    /// durée de la vidéo exportée (plus longue avec un ralenti)
+    pub fn out_dur(&self) -> f64 {
+        TimeMap::new(self.t_in, self.t_out, Some(&self.effects)).out((self.t_out - self.t_in).max(0.0))
+    }
+}
+
+/// Zoom du passage à l'instant `t` (temps du clip) : partie de l'image gardée, avec un départ et une fin en douceur.
+fn crop_at(fx: Option<&Effects>, t: f64) -> Option<[f64; 4]> {
+    let p = fx?.passage.as_ref()?;
+    if p.zoom <= 1.01 || t < p.a || t > p.b {
+        return None;
+    }
+    let ramp = (((t - p.a).min(p.b - t)) / 0.35).clamp(0.0, 1.0);
+    let e = ramp * ramp * (3.0 - 2.0 * ramp);
+    let z = 1.0 + (p.zoom.min(4.0) - 1.0) * e;
+    if z <= 1.005 {
+        return None;
+    }
+    let w = 1.0 / z;
+    Some([(p.cx - w / 2.0).clamp(0.0, 1.0 - w), (p.cy - w / 2.0).clamp(0.0, 1.0 - w), w, w])
+}
+
+/// Floute des zones d'une image BGRA (trois flous « boîte » de suite ≈ flou gaussien, assez fort pour rendre un texte illisible).
+pub fn blur_regions(px: &mut [u8], w: u32, h: u32, stride: u32, shown: (u32, u32), regions: &[[f64; 4]]) {
+    let (sw, sh) = (shown.0.min(w) as f64, shown.1.min(h) as f64);
+    for r in regions {
+        let x0 = (r[0] * sw).floor().clamp(0.0, sw - 1.0) as usize;
+        let y0 = (r[1] * sh).floor().clamp(0.0, sh - 1.0) as usize;
+        let x1 = ((r[0] + r[2]) * sw).ceil().clamp(x0 as f64 + 1.0, sw) as usize;
+        let y1 = ((r[1] + r[3]) * sh).ceil().clamp(y0 as f64 + 1.0, sh) as usize;
+        let (rw, rh) = (x1 - x0, y1 - y0);
+        if rw < 2 || rh < 2 {
+            continue;
+        }
+        let rad = ((sw.max(sh) / 90.0) as usize).clamp(4, 40).min(rw.max(rh) / 2).max(1);
+        let st = stride as usize;
+        let mut line = vec![0u32; rw.max(rh) * 4];
+        for _ in 0..3 {
+            // horizontal
+            for y in y0..y1 {
+                let row = y * st;
+                for (i, x) in (x0..x1).enumerate() {
+                    for c in 0..4 {
+                        line[i * 4 + c] = px[row + x * 4 + c] as u32;
+                    }
+                }
+                box_line(&line[..rw * 4], rw, rad, |i, c, v| px[row + (x0 + i) * 4 + c] = v);
+            }
+            // vertical
+            for x in x0..x1 {
+                for (i, y) in (y0..y1).enumerate() {
+                    for c in 0..4 {
+                        line[i * 4 + c] = px[y * st + x * 4 + c] as u32;
+                    }
+                }
+                box_line(&line[..rh * 4], rh, rad, |i, c, v| px[(y0 + i) * st + x * 4 + c] = v);
+            }
+        }
+    }
+}
+
+/// Moyenne glissante sur une ligne de `n` pixels (4 canaux), bords répétés.
+fn box_line(src: &[u32], n: usize, rad: usize, mut put: impl FnMut(usize, usize, u8)) {
+    let win = (2 * rad + 1) as u32;
+    for c in 0..4 {
+        let at = |i: isize| src[(i.clamp(0, n as isize - 1) as usize) * 4 + c];
+        let mut sum: u32 = (-(rad as isize)..=rad as isize).map(at).sum();
+        for i in 0..n {
+            put(i, c, (sum / win) as u8);
+            sum += at(i as isize + rad as isize + 1);
+            sum -= at(i as isize - rad as isize);
+        }
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -160,7 +302,7 @@ fn quality_word(bpp: f64) -> &'static str {
 
 /// Paramètres finaux (sans rien encoder) : sert aussi à l'estimation affichée.
 pub fn plan(s: &ExportSettings, info: &MediaInfo) -> Plan {
-    let dur = (s.t_out - s.t_in).max(0.1);
+    let dur = s.out_dur().max(0.1);
     let (sh, sw) = (info.height, info.width);
     let sfps = info.fps.round().max(1.0);
     let n_audio = s.volumes.iter().filter(|v| **v > 0.001).count();
@@ -284,85 +426,130 @@ fn bits_for_cq(w: u32, h: u32, fps: f64, cq: u32) -> u32 {
 /// (largeur, hauteur, i/s) réellement encodés + images H.264 (heures relatives au début).
 type Encoded = ((u32, u32, u32), Vec<Packet>);
 
+/// Un morceau à encoder : un clip, sa sélection et ses effets.
+pub struct Part<'a> {
+    pub src: &'a Path,
+    pub info: &'a MediaInfo,
+    pub t_in: f64,
+    pub t_out: f64,
+    pub fx: Option<&'a Effects>,
+}
+
 /// Décode la vidéo entre t_in et t_out et la ré-encode par la carte graphique.
 #[allow(clippy::too_many_arguments)]
-fn encode_video(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, t_in: f64, t_out: f64, (w, h, fps): (u32, u32, f64), bits: u32, sharpen: bool, (lo, hi): (f64, f64), stage: &str) -> Result<Encoded, String> {
+fn encode_video(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, t_in: f64, t_out: f64, dims: (u32, u32, f64), bits: u32, sharpen: bool, range: (f64, f64), stage: &str) -> Result<Encoded, String> {
+    encode_parts(app, job, &[Part { src, info, t_in, t_out, fx: None }], dims, bits, sharpen, range, stage).map(|(d, p, _)| (d, p))
+}
+
+/// Encode les morceaux à la suite dans une seule vidéo. Renvoie aussi la durée de chaque morceau dans le résultat.
+#[allow(clippy::too_many_arguments)]
+fn encode_parts(app: &AppHandle, job: &Job, parts: &[Part], (w, h, fps): (u32, u32, f64), bits: u32, sharpen: bool, (lo, hi): (f64, f64), stage: &str) -> Result<((u32, u32, u32), Vec<Packet>, Vec<f64>), String> {
     let e = |x: windows::core::Error| x.to_string();
     let gpu = Gpu::new().map_err(e)?;
     let fps_i = fps.round().max(1.0) as u32;
     let mut enc = VideoEnc::new_with(&gpu, w, h, fps_i, "high", Some(bits), 0).map_err(|x| format!("encodeur : {x}"))?;
     enc.wait = true;
-    enc.input_bt601(info.bt601);
-    // décodage par la carte graphique si possible, sinon par le processeur
-    let gpu_dec = Reader::open_gpu(src, &gpu.dev).ok();
-    let r = match gpu_dec {
-        Some(r) => r,
-        None => {
-            let r = Reader::open(src, true).map_err(|x| format!("lecture du clip : {x}"))?;
-            let st = r.video.ok_or("Pas de vidéo dans ce fichier")?;
-            r.only(st).map_err(e)?;
-            r.want_rgb(st).map_err(|x| format!("décodage vidéo impossible (format non pris en charge par Windows) : {x}"))?;
-            r
-        }
-    };
-    let on_gpu = r.is_gpu();
-    let st = r.video.ok_or("Pas de vidéo dans ce fichier")?;
-    let size = r.frame_size(st).map_err(e)?;
-    // taille réelle de l'image (le décodeur arrondit souvent 1080 → 1088 lignes)
-    let shown = (size.0.min(info.width.max(2)), size.1.min(info.height.max(2)));
-    enc.for_source(shown.0, shown.1).map_err(e)?;
-    enc.sharpen(sharpen);
-    if t_in > 0.0 {
-        r.seek(t_in).map_err(e)?;
-    }
-    let tex = gpu.texture(size.0, size.1, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, false).map_err(e)?;
+    let maps: Vec<TimeMap> = parts.iter().map(|p| TimeMap::new(p.t_in, p.t_out, p.fx)).collect();
+    let total: f64 = parts.iter().zip(&maps).map(|(p, m)| m.out((p.t_out - p.t_in).max(0.0))).sum::<f64>().max(0.1);
     let start = now();
-    let half = 0.5 / info.fps.max(1.0);
-    let dur = (t_out - t_in).max(0.1);
-    let mut last_slot = -1i64;
     let mut out = Vec::new();
+    let mut last_slot = -1i64;
+    let mut done = 0.0;
+    let mut lens = Vec::new();
     let mut n = 0u32;
-    loop {
-        if job.cancelled() {
-            return Err("annulé".into());
-        }
-        // une image : soit une texture du décodeur, soit des pixels à envoyer à la carte
-        let (ft, gpu_frame, cpu_frame) = if on_gpu {
-            match r.next_gpu(st).map_err(e)? {
-                Some((t, tx, idx, keep)) => (t, Some((tx, idx, keep)), None),
-                None => break,
-            }
-        } else {
-            match r.next_frame(st, size).map_err(e)? {
-                Some(f) => (f.t, None, Some(f)),
-                None => break,
+    for (part, map) in parts.iter().zip(&maps) {
+        let info = part.info;
+        let blur: Vec<([f64; 4], f64, f64)> = part
+            .fx
+            .map(|f| {
+                f.blur
+                    .iter()
+                    .filter(|b| b.len() >= 4)
+                    .map(|b| ([b[0], b[1], b[2], b[3]], b.get(4).copied().unwrap_or(f64::MIN), b.get(5).copied().unwrap_or(f64::MAX)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let base = last_slot + 1;
+        enc.input_bt601(info.bt601);
+        // décodage par la carte graphique si possible (pas avec le flou : il se fait sur les pixels)
+        let gpu_dec = if blur.is_empty() { Reader::open_gpu(part.src, &gpu.dev).ok() } else { None };
+        let r = match gpu_dec {
+            Some(r) => r,
+            None => {
+                let r = Reader::open(part.src, true).map_err(|x| format!("lecture du clip : {x}"))?;
+                let st = r.video.ok_or("Pas de vidéo dans ce fichier")?;
+                r.only(st).map_err(e)?;
+                r.want_rgb(st).map_err(|x| format!("décodage vidéo impossible (format non pris en charge par Windows) : {x}"))?;
+                r
             }
         };
-        if ft < t_in - half {
-            continue; // la recherche repart de l'image clé précédente
+        let on_gpu = r.is_gpu();
+        let st = r.video.ok_or("Pas de vidéo dans ce fichier")?;
+        let size = r.frame_size(st).map_err(e)?;
+        // taille réelle de l'image (le décodeur arrondit souvent 1080 → 1088 lignes)
+        let shown = (size.0.min(info.width.max(2)), size.1.min(info.height.max(2)));
+        enc.for_source(shown.0, shown.1).map_err(e)?;
+        enc.sharpen(sharpen);
+        if part.t_in > 0.0 {
+            r.seek(part.t_in).map_err(e)?;
         }
-        if ft >= t_out - half {
-            break;
-        }
-        let rel = (ft - t_in).max(0.0);
-        let slot = (rel * fps).round() as i64;
-        if slot <= last_slot {
-            continue; // moins d'images par seconde que la source
-        }
-        last_slot = slot;
-        let at = start + slot as f64 / fps;
-        if let Some((tx, idx, _keep)) = gpu_frame {
-            enc.encode_slice(&tx, idx, shown.0, shown.1, at, &mut out).map_err(|x| format!("encodage : {x}"))?;
-        } else if let Some(f) = cpu_frame {
-            unsafe {
-                gpu.ctx.UpdateSubresource(&tex, 0, None, f.bgra.as_ptr() as _, f.w * 4, 0);
+        let tex = gpu.texture(size.0, size.1, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, false).map_err(e)?;
+        let half = 0.5 / info.fps.max(1.0);
+        let dur = (part.t_out - part.t_in).max(0.1);
+        loop {
+            if job.cancelled() {
+                return Err("annulé".into());
             }
-            enc.encode(&tex, f.w, f.h, at, &mut out).map_err(|x| format!("encodage : {x}"))?;
+            // une image : soit une texture du décodeur, soit des pixels à envoyer à la carte
+            let (ft, gpu_frame, cpu_frame) = if on_gpu {
+                match r.next_gpu(st).map_err(e)? {
+                    Some((t, tx, idx, keep)) => (t, Some((tx, idx, keep)), None),
+                    None => break,
+                }
+            } else {
+                match r.next_frame(st, size).map_err(e)? {
+                    Some(f) => (f.t, None, Some(f)),
+                    None => break,
+                }
+            };
+            if ft < part.t_in - half {
+                continue; // la recherche repart de l'image clé précédente
+            }
+            if ft >= part.t_out - half {
+                break;
+            }
+            let rel = (ft - part.t_in).max(0.0);
+            let slot = base + (map.out(rel) * fps).round() as i64;
+            if slot <= last_slot {
+                continue; // moins d'images par seconde que la source
+            }
+            // ralenti : la même image est répétée pour garder la fluidité
+            let first = (last_slot + 1).max(slot - 16);
+            enc.crop = crop_at(part.fx, ft);
+            if let Some(mut f) = cpu_frame {
+                let now: Vec<[f64; 4]> = blur.iter().filter(|(_, a, b)| ft >= *a && ft < *b).map(|(r, _, _)| *r).collect();
+                if !now.is_empty() {
+                    blur_regions(&mut f.bgra, f.w, f.h, f.w * 4, shown, &now);
+                }
+                unsafe {
+                    gpu.ctx.UpdateSubresource(&tex, 0, None, f.bgra.as_ptr() as _, f.w * 4, 0);
+                }
+                for sl in first..=slot {
+                    enc.encode(&tex, f.w, f.h, start + sl as f64 / fps, &mut out).map_err(|x| format!("encodage : {x}"))?;
+                }
+            } else if let Some((tx, idx, _keep)) = gpu_frame {
+                for sl in first..=slot {
+                    enc.encode_slice(&tx, idx, shown.0, shown.1, start + sl as f64 / fps, &mut out).map_err(|x| format!("encodage : {x}"))?;
+                }
+            }
+            last_slot = slot;
+            n += 1;
+            if n % 15 == 0 {
+                progress(app, lo + (hi - lo) * (done + map.out(rel)) / total, stage);
+            }
         }
-        n += 1;
-        if n % 15 == 0 {
-            progress(app, lo + (hi - lo) * rel / dur, stage);
-        }
+        done += map.out(dur);
+        lens.push((last_slot + 1 - base).max(0) as f64 / fps);
     }
     enc.finish(&mut out).map_err(|x| format!("encodage : {x}"))?;
     for p in out.iter_mut() {
@@ -371,7 +558,28 @@ fn encode_video(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, t_in: 
     if out.is_empty() {
         return Err("Aucune image encodée".into());
     }
-    Ok(((enc.w, enc.h, enc.fps), out))
+    Ok(((enc.w, enc.h, enc.fps), out, lens))
+}
+
+/// Son au rythme de la vidéo exportée : le passage ralenti est étiré (le son devient plus grave, effet ralenti).
+fn retime(pcm: Vec<i16>, map: &TimeMap, dur: f64) -> Vec<i16> {
+    if (map.k - 1.0).abs() < 1e-6 {
+        return pcm;
+    }
+    let frames_in = pcm.len() / 2;
+    let n = (map.out(dur) * 48_000.0) as usize;
+    let mut out = Vec::with_capacity(n * 2);
+    for j in 0..n {
+        let f = map.inv(j as f64 / 48_000.0) * 48_000.0;
+        let i = f.floor() as usize;
+        let t = (f - i as f64) as f32;
+        for c in 0..2 {
+            let a = pcm.get((i.min(frames_in.saturating_sub(1))) * 2 + c).copied().unwrap_or(0) as f32;
+            let b = pcm.get(((i + 1).min(frames_in.saturating_sub(1))) * 2 + c).copied().unwrap_or(0) as f32;
+            out.push((a + (b - a) * t) as i16);
+        }
+    }
+    out
 }
 
 fn write_mp4(path: &Path, (w, h, fps): (u32, u32, u32), packets: &[Packet], params: (&[u8], &[u8]), audio: &[mp4::Audio]) -> Result<(), String> {
@@ -427,7 +635,9 @@ pub fn export(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, s: &Expo
     let up = p.height > info.height;
 
     progress(app, 1.0, "Préparation du son…");
-    let audio = match mixed_audio(src, &s.volumes, info.tracks.len(), t_in, t_out)? {
+    let fx = Some(&s.effects);
+    let map = TimeMap::new(t_in, t_out, fx);
+    let audio = match mixed_audio(src, &s.volumes, info.tracks.len(), t_in, t_out)?.map(|p| retime(p, &map, t_out - t_in)) {
         Some(pcm) => {
             let kb = aenc::kbps(p.a_kbps);
             vec![mp4::Audio { title: "Son".into(), frames: aenc::encode_at(&pcm, kb).map_err(|e| format!("son : {e}"))?, kbps: kb }]
@@ -439,7 +649,8 @@ pub fn export(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, s: &Expo
     let res = (|| -> Result<(), String> {
         if p.mode == "quality" {
             let bits = bits_for_cq(p.width, p.height, p.fps, p.cq);
-            let (dims, pk) = encode_video(app, job, src, info, t_in, t_out, (p.width, p.height, p.fps), bits, s.sharpen || up, (3.0, 98.0), "Encodage…")?;
+            let part = [Part { src, info, t_in, t_out, fx }];
+            let (dims, pk, _) = encode_parts(app, job, &part, (p.width, p.height, p.fps), bits, s.sharpen || up, (3.0, 98.0), "Encodage…")?;
             write_mp4(&out, dims, &pk, (&[], &[]), &audio)
         } else {
             // poids garanti : on vise le débit calculé, et on resserre si le fichier dépasse
@@ -449,7 +660,8 @@ pub fn export(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, s: &Expo
             for attempt in 0..3 {
                 let stage = if attempt == 0 { "Compression…" } else { "Ajustement du poids…" };
                 let lo = 3.0 + attempt as f64 * 10.0;
-                let (dims, pk) = encode_video(app, job, src, info, t_in, t_out, (p.width, p.height, p.fps), v as u32, s.sharpen || up, (lo, 98.0), stage)?;
+                let part = [Part { src, info, t_in, t_out, fx }];
+                let (dims, pk, _) = encode_parts(app, job, &part, (p.width, p.height, p.fps), v as u32, s.sharpen || up, (lo, 98.0), stage)?;
                 write_mp4(&out, dims, &pk, (&[], &[]), &audio)?;
                 let size = out.metadata().map(|m| m.len() as f64).unwrap_or(0.0);
                 if size <= p.limit * 0.995 {
@@ -603,6 +815,36 @@ pub fn save_edit(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, t_in:
     }
     progress(app, 100.0, "Terminé");
     Ok(target.to_string_lossy().to_string())
+}
+
+/// Assemble plusieurs clips à la suite dans un nouveau clip (« Montage_… »), son compris.
+pub fn montage(app: &AppHandle, job: &Job, paths: &[PathBuf], quality: &str, root: &Path) -> Result<String, String> {
+    com();
+    if paths.len() < 2 {
+        return Err("Choisis au moins deux clips.".into());
+    }
+    let infos: Vec<MediaInfo> = paths.iter().map(|p| media_info(p).map_err(|e| format!("{} : {e}", p.file_name().unwrap_or_default().to_string_lossy()))).collect::<Result<_, _>>()?;
+    let first = &infos[0];
+    let fps = first.fps.round().max(1.0);
+    let q = crate::recorder::quality_q(quality).saturating_sub(2).max(12);
+    let bits = bits_for_cq(first.width, first.height, fps, q);
+    let parts: Vec<Part> = paths.iter().zip(&infos).map(|(p, i)| Part { src: p, info: i, t_in: 0.0, t_out: i.duration, fx: None }).collect();
+    let (dims, pk, lens) = encode_parts(app, job, &parts, (first.width, first.height, fps), bits, false, (2.0, 90.0), "Assemblage…")?;
+    progress(app, 92.0, "Son…");
+    let mut pcm: Vec<i16> = Vec::new();
+    for ((p, i), len) in paths.iter().zip(&infos).zip(&lens) {
+        let n = (len * 48_000.0).round() as usize * 2;
+        let mut a = mixed_audio(p, &vec![1.0; i.tracks.len()], i.tracks.len(), 0.0, i.duration)?.unwrap_or_default();
+        a.resize(n, 0);
+        pcm.extend(a);
+    }
+    let audio = vec![mp4::Audio { title: "Son".into(), frames: aenc::encode(&pcm).map_err(|e| format!("son : {e}"))?, kbps: 192 }];
+    let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+    let out = unique(root.join(format!("Montage_{stamp}.mp4")));
+    write_mp4(&out, dims, &pk, (&[], &[]), &audio)?;
+    clip_index_set(&out, lens.iter().sum(), &["Son".to_string()]);
+    progress(app, 100.0, "Terminé");
+    Ok(out.to_string_lossy().to_string())
 }
 
 pub type SharedJob = Arc<Mutex<Option<Arc<Job>>>>;

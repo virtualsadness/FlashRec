@@ -24,6 +24,7 @@ pub struct ClipInfo {
     pub apps: Vec<String>,
     pub tracks: Vec<String>,
     pub thumb: String, // chemin de la miniature (vide si pas encore faite)
+    pub fav: bool,
 }
 
 #[derive(Serialize)]
@@ -78,6 +79,7 @@ fn info_for(p: &Path, root: &Path, idx: &Map<String, Value>) -> Option<ClipInfo>
         apps: arr("apps"),
         tracks: arr("tracks"),
         thumb: if th.exists() { th.to_string_lossy().into() } else { String::new() },
+        fav: e.and_then(|v| v.get("fav")).and_then(|v| v.as_bool()).unwrap_or(false),
     })
 }
 
@@ -137,6 +139,42 @@ pub fn ensure_thumb(p: &Path, root: &Path) -> (String, f64) {
         crate::editor::thumbnail(p, &th, (dur / 2.0).min(1.0));
     }
     (if th.exists() { th.to_string_lossy().into() } else { String::new() }, dur)
+}
+
+/// Change une info d'un clip dans clips.json (favori).
+fn set_meta(p: &Path, key: &str, value: Value) {
+    let _g = crate::recorder::INDEX_LOCK.lock().unwrap();
+    let mut idx = index();
+    let e = idx.entry(p.file_name().unwrap_or_default().to_string_lossy().to_string()).or_insert_with(|| serde_json::json!({ "apps": [], "tracks": [] }));
+    if let Some(o) = e.as_object_mut() {
+        o.insert(key.into(), value);
+    }
+    save_index(&idx);
+}
+
+pub fn set_fav(p: &Path, on: bool) {
+    set_meta(p, "fav", on.into());
+}
+
+/// Nettoyage automatique : les clips de « Mes clips » plus vieux que `days` jours vont à la corbeille.
+/// Jamais les favoris, jamais les clips rangés dans un dossier, jamais les exports. Renvoie le nombre de clips enlevés.
+pub fn auto_clean(root: &Path, days: u64) -> usize {
+    if days == 0 {
+        return 0;
+    }
+    let limit = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+    let idx = index();
+    let mut n = 0;
+    for c in list_clips(root, None) {
+        let p = Path::new(&c.path);
+        let old = p.metadata().and_then(|m| m.modified()).map(|t| t < limit).unwrap_or(false);
+        let fav = idx.get(&p.file_name().unwrap_or_default().to_string_lossy().to_string()).and_then(|v| v.get("fav")).and_then(|v| v.as_bool()).unwrap_or(false);
+        if old && !fav && recycle(p) {
+            let _ = std::fs::remove_file(thumb_file(p, root));
+            n += 1;
+        }
+    }
+    n
 }
 
 /// Mettre à la corbeille (récupérable).

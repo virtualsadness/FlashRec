@@ -15,7 +15,7 @@ const SCENES: Scene[] = [
   {
     id: "local",
     title: "Tes clips restent sur ton PC",
-    text: "FlashRec filme ton écran et range les clips dans un dossier de ton ordinateur. Rien n'est envoyé sur internet.",
+    text: "FlashRec filme ton écran et range les clips dans un dossier de ton ordinateur. Rien n'est envoyé sur internet, sauf un clip que tu choisis d'envoyer dans ton salon Discord.",
     proof: "Preuve : ouvre ton dossier de clips, tout est là.",
     stage: `
       <div class="sc-row">
@@ -31,7 +31,7 @@ const SCENES: Scene[] = [
   {
     id: "net",
     title: "Deux connexions seulement, et tu sais lesquelles",
-    text: "FlashRec parle à GitHub pour vérifier les mises à jour, et à Discord pour ta connexion et ton statut « Joue à FlashRec », que tu peux couper dans les réglages. C'est tout.",
+    text: "FlashRec parle à GitHub pour les mises à jour, et à Discord pour ta connexion, ton statut « Joue à FlashRec » et les clips que tu envoies dans ton salon. Le compteur d'utilisateurs, seulement si tu l'acceptes, télécharge juste un fichier vide sur GitHub. C'est tout.",
     proof: "Pas de publicité, pas de pistage, pas de serveur caché.",
     stage: `
       <div class="sc-net">

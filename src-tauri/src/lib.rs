@@ -8,7 +8,9 @@ mod native;
 mod presence;
 mod recorder;
 mod screenshot;
+mod stats;
 mod system;
+mod webhook;
 mod wincapture;
 
 use std::sync::Arc;
@@ -379,6 +381,31 @@ fn save_edit(app: AppHandle, core: State<Core>, path: String, t_in: f64, t_out: 
     r
 }
 
+#[tauri::command(async)]
+fn make_montage(app: AppHandle, core: State<Core>, paths: Vec<String>) -> Result<String, String> {
+    let job = start_job(&core)?;
+    let list: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
+    let r = editor::montage(&app, &job, &list, &core.cfg.get_str("quality"), &core.cfg.clips_dir());
+    *core.job.lock().unwrap() = None;
+    r
+}
+
+#[tauri::command]
+fn set_favorite(path: String, on: bool) {
+    library::set_fav(std::path::Path::new(&path), on);
+}
+
+/// Envoie un clip (ou un simple message de test) dans le salon Discord choisi dans les réglages.
+#[tauri::command(async)]
+fn send_webhook(core: State<Core>, path: Option<String>, message: String, url: Option<String>) -> Result<(), String> {
+    let url = url.unwrap_or_else(|| core.cfg.get_str("discord_webhook"));
+    if url.trim().is_empty() {
+        return Err("Aucun salon Discord choisi : colle le lien du webhook dans Réglages → Envoi.".into());
+    }
+    let limit = core.cfg.get("discord_limit_mb").as_f64().unwrap_or(10.0).max(10.0);
+    webhook::send(&url, path.as_deref().map(std::path::Path::new), &message, limit)
+}
+
 #[tauri::command]
 fn cancel_job(core: State<Core>) {
     if let Some(j) = core.job.lock().unwrap().as_ref() {
@@ -620,6 +647,23 @@ pub fn run() {
                 }),
             );
             presence::start(cfg.clone(), rec.clone());
+            stats::start(cfg.clone());
+            // nettoyage automatique des vieux clips (si activé), au démarrage puis toutes les 6 h
+            {
+                let (cfg2, app2) = (cfg.clone(), app.handle().clone());
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(90));
+                    let days = cfg2.get_u64("auto_clean_days");
+                    if days > 0 {
+                        let n = library::auto_clean(&cfg2.clips_dir(), days);
+                        if n > 0 {
+                            recorder::log_event(&format!("nettoyage : {n} clip(s) de plus de {days} jours mis à la corbeille"));
+                            let _ = app2.emit("auto-clean", n);
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
+                });
+            }
             app.manage(Core { cfg, rec: rec.clone(), keys, job: Default::default() });
             rec.start();
             if cfg!(debug_assertions) && std::env::var("FLASHREC_SELFTEST").as_deref() == Ok("edit") {
@@ -665,13 +709,32 @@ pub fn run() {
                                 preset: preset.into(), t_in: 0.0, t_out: info.duration, volumes: vec![1.0; info.tracks.len()],
                                 target_mb: if preset == "discord" { 10.0 } else { 0.0 },
                                 height: if preset == "custom" { Some(720) } else { None }, fps: None, priority: "sharp".into(),
-                                sharpen: false, codec: "h264".into(), cq: 18,
+                                sharpen: false, codec: "h264".into(), cq: 18, effects: Default::default(),
                             };
                             let t = std::time::Instant::now();
                             let r = editor::export(&app2, &job, &p, &info, &s, &dir.join("exports"));
                             log(format!("  export {preset} ({}) : {:?} ({} ms)", editor::plan(&s, &info).text, r.map(|o| format!("{o} {:.2} Mo", std::fs::metadata(&o).map(|m| m.len()).unwrap_or(0) as f64 / 1e6)), t.elapsed().as_millis()));
                         }
                     }
+                    // effets : flou + ralenti ×0,5 avec zoom ×2, puis assemblage de deux clips
+                    let p = dir.join("nouveau.mp4");
+                    if let Ok(info) = editor::media_info(&p) {
+                        let d = info.duration;
+                        let s = editor::ExportSettings {
+                            preset: "hq".into(), t_in: 0.0, t_out: d, volumes: vec![1.0; info.tracks.len()], target_mb: 0.0,
+                            height: None, fps: None, priority: "sharp".into(), sharpen: false, codec: "h264".into(), cq: 18,
+                            effects: serde_json::from_value(serde_json::json!({
+                                "blur": [[0.0, 0.0, 0.4, 0.3, 0.0, 1.5], [0.55, 0.6, 0.4, 0.35, 1.5, 99.0]],
+                                "passage": { "a": d * 0.3, "b": d * 0.6, "speed": 0.5, "zoom": 2.0, "cx": 0.7, "cy": 0.6 }
+                            })).unwrap(),
+                        };
+                        let t = std::time::Instant::now();
+                        let r = editor::export(&app2, &job_fx(), &p, &info, &s, &dir.join("exports"));
+                        log(format!("  effets (durée prévue {:.2}s) : {:?} ({} ms)", s.out_dur(), r.map(|o| editor::media_info(std::path::Path::new(&o)).map(|i| format!("{o} {:.2}s", i.duration))), t.elapsed().as_millis()));
+                    }
+                    let t = std::time::Instant::now();
+                    let m = editor::montage(&app2, &job_fx(), &[dir.join("nouveau.mp4"), dir.join("ancien.mp4")], "high", &dir);
+                    log(format!("montage : {:?} ({} ms)", m.map(|o| editor::media_info(std::path::Path::new(&o)).map(|i| format!("{o} {:.2}s pistes {:?}", i.duration, i.tracks))), t.elapsed().as_millis()));
                     log("FIN".into());
                 });
             }
@@ -694,6 +757,8 @@ pub fn run() {
                     std::thread::sleep(std::time::Duration::from_secs(5));
                     let found: Vec<String> = std::fs::read_dir(&clips).map(|d| d.flatten().map(|e| format!("{} ({} Ko)", e.file_name().to_string_lossy(), e.metadata().map(|m| m.len() / 1024).unwrap_or(0))).collect()).unwrap_or_default();
                     log(format!("après {:.1}s, clips : {found:?}", t.elapsed().as_secs_f64()));
+                    log(format!("webhook factice : {:?}", webhook::send("https://discord.com/api/webhooks/1/flashrec-test-invalide", None, "test", 10.0)));
+                    log(format!("lien non Discord : {:?}", webhook::send("https://exemple.com/hook", None, "test", 10.0)));
                     let t = std::time::Instant::now();
                     log(format!("capture : {:?} en {} ms", screenshot::take(&shots, 0, 0), t.elapsed().as_millis()));
                 });
@@ -759,10 +824,15 @@ pub fn run() {
             hotkeys_resume, buffered_seconds, clips_dir, open_captures, list_clips, list_folders, clip_thumb,
             create_folder, rename_folder, delete_folder, copy_to_folder, rename_clip, delete_clip, copy_clip,
             capture_sources, set_autostart, rec_sources, editor_open, editor_frames, export_plan, export_clip, save_edit,
-            cancel_job, selftest_mode, selftest_log, discord_account, discord_login, discord_logout, presence_info, app_version, import_background, list_backgrounds, delete_background, selftest_mode_arg, captures_dir, list_captures, copy_capture, delete_capture, watch_audio
+            cancel_job, selftest_mode, selftest_log, discord_account, discord_login, discord_logout, presence_info, app_version, import_background, list_backgrounds, delete_background, selftest_mode_arg, captures_dir, list_captures, copy_capture, delete_capture, watch_audio,
+            make_montage, set_favorite, send_webhook
         ])
         .run(tauri::generate_context!())
         .expect("impossible de lancer FlashRec");
+}
+
+fn job_fx() -> editor::Job {
+    editor::Job::default()
 }
 
 /// Développement : affiche d'où vient une demande de mémoire démesurée avant que l'appli ne s'arrête.
