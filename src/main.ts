@@ -7,7 +7,7 @@ import THEMES from "./themes.json";
 import { open as pickDir } from "@tauri-apps/plugin-dialog";
 import { menu } from "./library";
 import { clipsPageHtml, initLibrary, refreshAll, refreshExports } from "./library";
-import { initEditor, openEditor, closeEditor, editorOpen, dialog } from "./editor";
+import { initEditor, openEditor, closeEditor, editorOpen, dialog, isChannelLink } from "./editor";
 import { initAccount, settingsCardsHtml, aboutPageHtml } from "./account";
 import { capturesPageHtml, initCaptures, refreshCaptures } from "./captures";
 import { watchPageHtml, initViewer, openViewer, stopViewer } from "./viewer";
@@ -329,9 +329,9 @@ function buildPages() {
             <button class="preset" data-mb="500">500 Mo · Nitro</button></div></div>
         <div class="row"><label>Dossier des clips</label><input type="text" id="clipsdir" readonly>
           <button class="btn" id="btn-browse" style="margin:0">Changer…</button></div>
-        <div class="row"><label>Salon Discord</label><input type="text" id="webhook" spellcheck="false" placeholder="Lien du webhook : https://discord.com/api/webhooks/…">
+        <div class="row"><label>Salon Discord</label><input type="text" id="webhook" spellcheck="false" placeholder="Lien du salon : https://discord.com/channels/…">
           <button class="btn" id="btn-wtest" style="margin:0">${icon("send", 16)}<span>Tester</span></button></div>
-        <div class="small" style="margin:-4px 0 6px 164px">Pour envoyer un clip dans le salon de ton staff en un clic. Dans Discord : paramètres du salon → Intégrations → Webhooks → Nouveau webhook → Copier l'URL.</div>
+        <div class="small" style="margin:-4px 0 6px 164px">Dans Discord : clic droit sur le salon de ton staff → Copier le lien. Ensuite, « Partager sur Discord » copie le clip et t'ouvre ce salon : tu n'as plus qu'à faire Ctrl+V puis Entrée.</div>
       </div>
       <div class="card">
         <h2>Apparence</h2><div class="sep"></div>
@@ -410,13 +410,21 @@ function buildPages() {
   wh.value = cfg.discord_webhook ?? "";
   wh.onchange = async () => {
     const v = wh.value.trim();
-    if (v && !/^https:\/\/(ptb\.|canary\.)?discord(app)?\.com\/api\/webhooks\//.test(v)) { toast("Ce lien n'est pas un webhook Discord"); return; }
+    if (v && !isChannelLink(v) && !/^https:\/\/(ptb\.|canary\.)?discord(app)?\.com\/api\/webhooks\//.test(v)) { toast("Ce lien n'est pas un lien de salon Discord"); return; }
     await setCfg("discord_webhook", v);
     toast(v ? "Salon Discord enregistré" : "Salon Discord retiré");
   };
   $("#btn-wtest").onclick = async () => {
     const v = wh.value.trim();
-    if (!v) { toast("Colle d'abord le lien du webhook"); return; }
+    if (!v) { toast("Colle d'abord le lien du salon"); return; }
+    if (isChannelLink(v)) {
+      try {
+        if (v !== cfg.discord_webhook) await setCfg("discord_webhook", v);
+        await invoke("open_discord_channel", { link: v });
+        toast("Salon ouvert dans Discord");
+      } catch (e) { dialog("Test impossible", String(e), [["ok", "OK", true]]); }
+      return;
+    }
     try {
       await invoke("send_webhook", { path: null, message: "✅ FlashRec est relié à ce salon : les clips arriveront ici.", url: v });
       if (v !== cfg.discord_webhook) await setCfg("discord_webhook", v);
@@ -717,10 +725,38 @@ async function selftest() {
     } catch (err) { await invoke("selftest_log", { msg: `ERREUR ${err}` }); }
     await new Promise((r) => setTimeout(r, 1200));
     const ed = edOf();
-    ed.fx = { blur: [[0.02, 0.05, 0.3, 0.25, 0.5, 2.5], [0.6, 0.7, 0.3, 0.2, 2, 5]], slow: 0.5, zoom: 2, a: 1.5, b: 4.5, cx: 0.7, cy: 0.6 };
+    ed.fx = { blur: [[0.02, 0.05, 0.3, 0.25, 0.5, 2.5], [0.6, 0.7, 0.3, 0.2, 2, 5]], slow: { a: 1.5, b: 3.5, k: 0.5 }, zoom: { a: 2.5, b: 4.5, z: 2, cx: 0.7, cy: 0.6 } };
+    ed.sel = { kind: "blur", i: 0 };
+    if (arg === "zoomtl") { ed.tz = 3; ed.t0 = 1; }
     ed.commit(); ed.fxChanged();
     ed.seek(arg === "zoom" ? 3.0 : 0.3);
     await new Promise((r) => setTimeout(r, 800));
+    ed.layoutTl?.();
+    if (arg === "drag") {
+      await new Promise((r) => setTimeout(r, 300));
+      const cv = ed.canvas as HTMLCanvasElement, r = cv.getBoundingClientRect(), fire = (t: string, x: number, y: number) =>
+        (t === "mousedown" ? cv : window).dispatchEvent(new MouseEvent(t, { bubbles: true, clientX: r.left + x, clientY: r.top + y }));
+      const drag = (x0: number, y0: number, x1: number) => { fire("mousedown", x0, y0); fire("mousemove", x1, y0); fire("mouseup", x1, y0); };
+      const log = (m: string) => invoke("selftest_log", { msg: m });
+      const rowY = (i: number) => 22 + 2 + i * 22 + 9;   // ralenti, zoom, flou 1, flou 2
+      const f = ed.fx.blur[0], mid = (ed.t2x(f[4]) + ed.t2x(f[5])) / 2;
+      await log(`flou 1 avant : ${f[4].toFixed(2)} → ${f[5].toFixed(2)}`);
+      drag(mid, rowY(2), mid + ed.pps());            // déplacer d'une seconde
+      await log(`flou 1 déplacé (+1 s attendu) : ${f[4].toFixed(2)} → ${f[5].toFixed(2)} ; choisi=${JSON.stringify(ed.sel)}`);
+      const xb = ed.t2x(f[5]);
+      drag(xb - 2, rowY(2), xb - 2 + ed.pps() * 0.5);  // étirer la fin d'une demi-seconde
+      await log(`flou 1 étiré (fin +0,5 s attendu) : ${f[4].toFixed(2)} → ${f[5].toFixed(2)}`);
+      const xs = ed.t2x(ed.fx.slow.a);
+      drag(xs + 2, rowY(0), xs + 2 - ed.pps() * 0.5); // début du ralenti 0,5 s plus tôt
+      await log(`ralenti début (1,00 attendu) : ${ed.fx.slow.a.toFixed(2)} → ${ed.fx.slow.b.toFixed(2)}`);
+      const fy = ed.fy() + 20, xi = ed.t2x(ed.tin);
+      drag(xi + 3, fy, xi + 3 + ed.pps());            // poignée de début du clip
+      await log(`découpe début (~1 s attendu) : ${ed.tin.toFixed(2)}`);
+      ed.onKey(new KeyboardEvent("keydown", { key: "Delete" }));
+      await log(`après Suppr : ${ed.fx.blur.length} zone(s) floue(s), choisi=${JSON.stringify(ed.sel)}`);
+      ed.zoomTl(4); await log(`zoom frise : ${ed.tz.toFixed(1)} t0=${ed.t0.toFixed(2)}`);
+      return;
+    }
     const st = document.querySelector<HTMLElement>("#ed-stage")!;
     await invoke("selftest_log", { msg: `fx : transform=${st.style.transform || "aucun"} rate=${ed.video.playbackRate} boîtes=${document.querySelectorAll(".fx-box").length} estimation=${document.querySelector("#ed-est")?.textContent}` });
     return;

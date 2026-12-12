@@ -1,7 +1,7 @@
 // Bibliothèque : clips, filtres, dossiers, menu clic droit, exports.
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { sendToChannel, dialog, _ed } from "./editor";
+import { sendToChannel, dialog, _ed, isChannelLink, openChannelWith } from "./editor";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { icon } from "./icons";
 import { keyLabel } from "./main";
@@ -93,7 +93,10 @@ function card(c: Clip, exportMode = false): HTMLElement {
 /** Copie le clip pour le coller dans Discord ; trop lourd : l'éditeur le compresse d'abord sous la limite. */
 async function shareDiscord(c: Clip) {
   const limit = (Number(ctx.cfg().discord_limit_mb) || 10) * 1e6 * 0.98;
-  if (c.size <= limit) return copyFile(c.path, "Copié : fais Ctrl+V dans Discord");
+  if (c.size <= limit) {
+    if (isChannelLink(ctx.cfg().discord_webhook ?? "")) return openChannelWith(c.path, ctx.toast);
+    return copyFile(c.path, "Copié : fais Ctrl+V dans Discord");
+  }
   ctx.openEditor(c.path);
   for (let i = 0; i < 150; i++) {
     await new Promise((r) => setTimeout(r, 100));
@@ -138,7 +141,8 @@ function clipMenu(e: MouseEvent, c: Clip, exportMode: boolean) {
     items.push(["layers", "Assembler avec d'autres clips…", () => { startPicking(); togglePick(c.path); }]);
   }
   items.unshift(["discord", "Partager sur Discord (Ctrl+V)", () => shareDiscord(c)]);
-  if (ctx.cfg().discord_webhook) items.push(["send", "Envoyer dans le salon Discord", () => sendToChannel(c.path, ctx.toast)]);
+  const target = ctx.cfg().discord_webhook ?? "";
+  if (target && !isChannelLink(target)) items.push(["send", "Envoyer dans le salon Discord", () => sendToChannel(c.path, ctx.toast)]);
   items.push(["copy", "Copier le fichier", () => copyFile(c.path)]);
   items.push(["folder", "Afficher dans l'explorateur", () => revealItemInDir(c.path)]);
   items.push("-");

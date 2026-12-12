@@ -10,6 +10,18 @@ const HOSTS: &[&str] = &[
     "https://canary.discord.com/api/webhooks/",
 ];
 
+/// Lien de salon (clic droit sur le salon → Copier le lien) : (serveur, salon).
+pub fn channel(link: &str) -> Option<(String, String)> {
+    let u = link.trim().trim_end_matches('/');
+    let rest = ["https://discord.com/channels/", "https://ptb.discord.com/channels/", "https://canary.discord.com/channels/", "https://discordapp.com/channels/"]
+        .iter()
+        .find_map(|h| u.strip_prefix(h))?;
+    let mut it = rest.split('/');
+    let (g, c) = (it.next()?, it.next()?);
+    let digits = |s: &str| !s.is_empty() && s.len() <= 25 && s.bytes().all(|b| b.is_ascii_digit());
+    ((g == "@me" || digits(g)) && digits(c)).then(|| (g.to_string(), c.to_string()))
+}
+
 pub fn valid(url: &str) -> bool {
     let u = url.trim();
     HOSTS.iter().any(|h| u.starts_with(h) && u.len() > h.len() + 10) && !u.contains(char::is_whitespace)
@@ -85,4 +97,18 @@ fn rand_hex() -> String {
     let mut b = [0u8; 12];
     let _ = getrandom::fill(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn liens_de_salon() {
+        let ok = super::channel("https://discord.com/channels/1575113425456201853/1575209804622987474");
+        assert_eq!(ok, Some(("1575113425456201853".into(), "1575209804622987474".into())));
+        assert!(super::channel("https://ptb.discord.com/channels/@me/123/").is_some());
+        assert!(super::channel("https://discord.com/api/webhooks/1/abc").is_none());
+        assert!(super::channel("https://discord.com/channels/12/abc").is_none());
+        assert!(super::channel("https://evil.com/channels/1/2").is_none());
+        assert!(super::channel("https://discord.com/channels/1/2;calc").is_none());
+    }
 }

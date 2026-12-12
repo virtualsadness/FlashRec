@@ -128,10 +128,21 @@ pub struct ExportSettings {
 pub struct Passage {
     pub a: f64,
     pub b: f64,
+    #[serde(default = "one")]
     pub speed: f64,
+    #[serde(default = "one")]
     pub zoom: f64,
+    #[serde(default = "half")]
     pub cx: f64,
+    #[serde(default = "half")]
     pub cy: f64,
+}
+
+fn one() -> f64 {
+    1.0
+}
+fn half() -> f64 {
+    0.5
 }
 
 /// Effets de l'export : zones floutées (x, y, largeur, hauteur de 0 à 1, puis début et fin en secondes du clip ;
@@ -142,6 +153,9 @@ pub struct Effects {
     pub blur: Vec<Vec<f64>>,
     #[serde(default)]
     pub passage: Option<Passage>,
+    /// zoom sur son propre passage (sinon celui du ralenti)
+    #[serde(default)]
+    pub zoom: Option<Passage>,
 }
 
 /// Correspondance temps source → temps de la vidéo exportée (le ralenti allonge son passage).
@@ -196,7 +210,8 @@ impl ExportSettings {
 
 /// Zoom du passage à l'instant `t` (temps du clip) : partie de l'image gardée, avec un départ et une fin en douceur.
 fn crop_at(fx: Option<&Effects>, t: f64) -> Option<[f64; 4]> {
-    let p = fx?.passage.as_ref()?;
+    let f = fx?;
+    let p = f.zoom.as_ref().or(f.passage.as_ref())?;
     if p.zoom <= 1.01 || t < p.a || t > p.b {
         return None;
     }

@@ -11,11 +11,16 @@ type Plan = { mode: string; dur: number; text: string };
 type TrackState = { vol: number; muted: boolean };
 /** Zone floue : x, y, largeur, hauteur (0 à 1), puis début et fin en secondes du clip. */
 type Box = [number, number, number, number, number, number];
-/** Effets de l'export : zones floues (0 à 1), ralenti / zoom sur un passage [a, b], centre du zoom. */
-type Fx = { blur: Box[]; slow: number; zoom: number; a: number; b: number; cx: number; cy: number };
+type Slow = { a: number; b: number; k: number };
+type Zoom = { a: number; b: number; z: number; cx: number; cy: number };
+/** Effets : zones floues, un ralenti et un zoom, chacun avec son début et sa fin (blocs sur la frise). */
+type Fx = { blur: Box[]; slow: Slow | null; zoom: Zoom | null };
+type Sel = { kind: "blur"; i: number } | { kind: "slow" } | { kind: "zoom" } | null;
+type Blk = { kind: "blur" | "slow" | "zoom"; i: number; a: number; b: number; label: string; color: string };
+const noFx = (): Fx => ({ blur: [], slow: null, zoom: null });
+const copyFx = (f: Fx): Fx => ({ blur: f.blur.map((b) => [...b] as Box), slow: f.slow && { ...f.slow }, zoom: f.zoom && { ...f.zoom } });
+const FX_ROW = 22;
 type Snap = { tin: number; tout: number; tracks: TrackState[]; fx: Fx };
-const noFx = (): Fx => ({ blur: [], slow: 1, zoom: 1, a: 0, b: 0, cx: 0.5, cy: 0.5 });
-const copyFx = (f: Fx): Fx => ({ ...f, blur: f.blur.map((b) => [...b] as Box) });
 const fmtX = (v: number) => "×" + String(v).replace(".", ",");
 
 export type EditorCtx = {
@@ -26,7 +31,7 @@ export type EditorCtx = {
   onChanged: () => void; // bibliothèque / exports à rafraîchir
 };
 
-const RULER_H = 22, FRAMES_H = 46, LANE_H = 46;
+const RULER_H = 22, FRAMES_H = 46, LANE_H = 40;
 const COLORS: Record<string, string> = { FiveM: "#ff9a3c", "GTA V": "#ff9a3c", Discord: "#7983f5", Micro: "#3ddc84", "Son du PC": "#5cc8ff" };
 const PALETTE = ["#f5c542", "#e66bd5", "#4fd1c5", "#f78c6b", "#a3e635"];
 const trackColor = (n: string, i: number) => COLORS[n] ?? PALETTE[i % PALETTE.length];
@@ -55,7 +60,20 @@ export async function closeEditor(): Promise<boolean> {
   return true;
 }
 /** Envoie un fichier dans le salon Discord choisi dans les réglages, avec un message facultatif. */
+/** Lien d'un salon (clic droit sur le salon → Copier le lien), pas un webhook. */
+export const isChannelLink = (v: string) => /^https:\/\/(ptb\.|canary\.)?discord(app)?\.com\/channels\/(\d+|@me)\/\d+\/?$/.test(v.trim());
+
+/** Copie le clip et ouvre le salon choisi dans Discord : il ne reste qu'à faire Ctrl+V puis Entrée. */
+export async function openChannelWith(path: string, toast: (t: string, ms?: number) => void) {
+  try {
+    if (!(await invoke<boolean>("copy_clip", { path }))) { toast("Copie impossible"); return; }
+    await invoke("open_discord_channel", { link: ctx.cfg().discord_webhook });
+    toast("Salon ouvert dans Discord : fais Ctrl+V puis Entrée", 6000);
+  } catch (e) { dialog("Envoi impossible", esc(String(e)), [["ok", "OK", true]]); }
+}
+
 export async function sendToChannel(path: string, toast: (t: string, ms?: number) => void) {
+  if (isChannelLink(ctx.cfg().discord_webhook ?? "")) return openChannelWith(path, toast);
   const name = path.split("\\").pop()!;
   const p = dialog("Envoyer dans le salon Discord", `<div class="small" style="margin-bottom:8px">${esc(name)}</div>
     <textarea id="wh-msg" rows="4" maxlength="1900" placeholder="Message (facultatif) : ID du joueur, motif, ce qu'il faut regarder…"></textarea>`,
@@ -132,9 +150,12 @@ class Editor {
   drag: null | "in" | "out" | "head" = null;
   planTimer = 0;
   fx: Fx = noFx();
-  adding = false;
-  /** zone floue choisie (ses Début / Fin suivent la tête de lecture) */
-  selBlur = -1;
+  /** bloc d'effet choisi sur la frise */
+  sel: Sel = null;
+  /** zoom de la frise (1 = tout le clip) et début de la partie visible (s) */
+  tz = 1;
+  t0 = 0;
+  tlDrag: null | { kind: string; i: number; edge: "a" | "b" | "move"; off: number; len: number } = null;
 
   constructor(path: string) {
     this.path = path;
@@ -214,7 +235,10 @@ class Editor {
           </div>
           <div class="card ed-tl">
             <div class="ed-heads">
-              <div style="height:${RULER_H}px"></div>
+              <div class="tl-zoom" style="height:${RULER_H}px">
+                <button class="iconbtn" id="tl-zout" title="Dézoomer la frise (Ctrl + molette)">−</button>
+                <button class="iconbtn" id="tl-zin" title="Zoomer la frise (Ctrl + molette)">+</button></div>
+              <div class="ed-vhead" id="ed-fxhead">${icon("blur", 16)}<b>Effets</b></div>
               <div class="ed-vhead" style="height:${FRAMES_H + 6}px">${icon("film", 16)}<b>Vidéo</b></div>
               <div id="ed-tracks"></div>
               <div class="small" id="ed-aload">${this.names.length ? "Chargement des pistes audio…" : "Ce clip n'a pas de son"}</div>
@@ -250,24 +274,16 @@ class Editor {
             </div>
           </div>
           <div class="card ed-fx">
-            <h2>Effets</h2><div class="small">Pour les exports (Discord, haute qualité…). Le clip d'origine ne change pas.</div><div class="sep"></div>
-            <div class="fxrow"><label>${icon("slow", 16)}<span>Ralenti</span></label><div class="seg" id="fx-slow">
-              <button data-v="1">Non</button><button data-v="0.5">×0,5</button><button data-v="0.25">×0,25</button></div></div>
-            <div class="fxrow"><label>${icon("zoom", 16)}<span>Zoom</span></label><div class="seg" id="fx-zoom">
-              <button data-v="1">Non</button><button data-v="1.5">×1,5</button><button data-v="2">×2</button><button data-v="3">×3</button></div></div>
-            <div class="fxrow" id="fx-pass"><label>Passage</label>
-              <button class="txtbtn" id="fx-a" title="Le passage commence à la tête de lecture">${icon("markin", 16)}<span>Début</span></button>
-              <button class="txtbtn" id="fx-b" title="Le passage s'arrête à la tête de lecture">${icon("markout", 16)}<span>Fin</span></button>
-              <span class="small" id="fx-range"></span></div>
-            <div class="small" id="fx-hint">Clique sur la vidéo pour choisir le centre du zoom.</div>
-            <div class="fxrow"><label>${icon("blur", 16)}<span>Flou</span></label>
-              <button class="btn" id="fx-addblur" style="margin:0">${icon("plus", 16)}<span>Zone floue</span></button>
-              <button class="iconbtn" id="fx-clrblur" title="Enlever toutes les zones floues">${icon("trash", 16)}</button></div>
-            <div class="small" id="fx-blurinfo"></div>
-            <div id="fx-blurlist"></div>
+            <h2>Effets</h2><div class="small">Pour les exports (Discord, haute qualité…). Le clip d'origine ne change pas.</div>
+            <div class="fx-add">
+              <button class="fx-tile" data-add="blur">${icon("blur", 20)}<span>Flou</span></button>
+              <button class="fx-tile" data-add="slow">${icon("slow", 20)}<span>Ralenti</span></button>
+              <button class="fx-tile" data-add="zoom">${icon("zoom", 20)}<span>Zoom</span></button>
+            </div>
+            <div id="fx-props"></div>
           </div>
           <div class="small keys">Espace lecture · I / O début / fin · ← → ±1 s (Maj ±5 s) · , . image par image ·
-            F plein écran · Ctrl+Z annuler · Ctrl+E Discord · M couper le micro · Échap retour</div>
+            Suppr enlever l'effet choisi · Ctrl + molette zoomer la frise · F plein écran · Ctrl+Z annuler · Ctrl+E Discord · M couper le micro · Échap retour</div>
         </div>
       </div>`;
     const $ = <T extends HTMLElement = HTMLElement>(s: string) => this.root.querySelector(s) as T;
@@ -290,56 +306,18 @@ class Editor {
     $("#fs-out").onclick = () => this.markOut();
     this.video.ondblclick = () => this.toggleFullscreen();
     this.video.onclick = (e) => {
-      if (this.fullscreen) this.togglePlay();
-      else if (this.fx.zoom > 1) {
+      if (this.fullscreen) return this.togglePlay();
+      const z = this.fx.zoom;
+      if (z && this.sel?.kind === "zoom") {
         const r = $("#ed-ov").getBoundingClientRect();
-        this.fx.cx = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
-        this.fx.cy = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+        z.cx = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+        z.cy = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
         this.commit(); this.fxChanged();
-      }
+      } else if (this.sel) { this.sel = null; this.fxChanged(); }
     };
-    // effets
-    $("#fx-slow").querySelectorAll<HTMLElement>("button").forEach((b) => (b.onclick = () => this.setFx("slow", Number(b.dataset.v))));
-    $("#fx-zoom").querySelectorAll<HTMLElement>("button").forEach((b) => (b.onclick = () => this.setFx("zoom", Number(b.dataset.v))));
-    $("#fx-a").onclick = () => {
-      const t = this.video.currentTime;
-      this.fx.a = Math.min(t, this.dur - 0.2);
-      if (this.fx.b < this.fx.a + 0.2) this.fx.b = Math.min(this.dur, this.fx.a + 2);
-      this.commit(); this.fxChanged();
-    };
-    $("#fx-b").onclick = () => {
-      const t = this.video.currentTime;
-      this.fx.b = Math.max(t, 0.2);
-      if (this.fx.a > this.fx.b - 0.2) this.fx.a = Math.max(0, this.fx.b - 2);
-      this.commit(); this.fxChanged();
-    };
-    $("#fx-addblur").onclick = () => { this.adding = !this.adding; this.fxChanged(); };
-    $("#fx-clrblur").onclick = () => { this.fx.blur = []; this.selBlur = -1; this.commit(); this.fxChanged(); };
-    const ov = $("#ed-ov");
-    ov.onmousedown = (e) => {
-      if (!this.adding) return;
-      e.preventDefault();
-      const r = ov.getBoundingClientRect();
-      const fx = (x: number) => Math.max(0, Math.min(1, (x - r.left) / r.width)), fy = (y: number) => Math.max(0, Math.min(1, (y - r.top) / r.height));
-      const x0 = fx(e.clientX), y0 = fy(e.clientY);
-      const tmp = document.createElement("div");
-      tmp.className = "fx-box drawing";
-      ov.append(tmp);
-      // nouvelle zone : sur toute la sélection, à régler ensuite avec Début / Fin
-      let box: Box = [x0, y0, 0, 0, this.tin, this.tout];
-      const mv = (ev: MouseEvent) => {
-        const x1 = fx(ev.clientX), y1 = fy(ev.clientY);
-        box = [Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0), this.tin, this.tout];
-        Object.assign(tmp.style, { left: `${box[0] * 100}%`, top: `${box[1] * 100}%`, width: `${box[2] * 100}%`, height: `${box[3] * 100}%` });
-      };
-      const up = () => {
-        removeEventListener("mousemove", mv); removeEventListener("mouseup", up);
-        this.adding = false;
-        if (box[2] > 0.015 && box[3] > 0.015) { this.fx.blur.push(box); this.selBlur = this.fx.blur.length - 1; this.commit(); }
-        this.fxChanged();
-      };
-      addEventListener("mousemove", mv); addEventListener("mouseup", up);
-    };
+    this.root.querySelectorAll<HTMLElement>(".fx-tile").forEach((b) => (b.onclick = () => this.addFx(b.dataset.add as "blur" | "slow" | "zoom")));
+    $("#tl-zin").onclick = () => this.zoomTl(1.6);
+    $("#tl-zout").onclick = () => this.zoomTl(1 / 1.6);
     new ResizeObserver(() => this.layoutOverlay()).observe($("#ed-vbox"));
     this.video.addEventListener("loadedmetadata", () => this.layoutOverlay());
     const seekBar = $("#fs-seek");
@@ -386,7 +364,6 @@ class Editor {
       m.onclick = () => { this.tracks[i].muted = !this.tracks[i].muted; this.volumesChanged(); this.commit(); };
       box.append(h);
     });
-    this.canvas.style.height = `${RULER_H + FRAMES_H + 6 + LANE_H * Math.max(1, this.names.length) + 4}px`;
 
     // lecture
     this.video.ontimeupdate = () => this.onPos();
@@ -399,6 +376,7 @@ class Editor {
     // timeline
     this.canvas.onmousedown = (e) => this.tlDown(e);
     this.canvas.onmousemove = (e) => this.tlHover(e);
+    this.canvas.addEventListener("wheel", (e) => this.tlWheel(e), { passive: false });
     new ResizeObserver(() => this.draw()).observe(this.canvas);
     this.changed();
     this.volumesChanged();
@@ -406,55 +384,88 @@ class Editor {
   }
 
   // ---------------------------------------------------------------- effets
-  passageOn() { return this.fx.slow < 1 || this.fx.zoom > 1; }
+  /** Les effets sous forme de blocs, un par ligne au-dessus des images. */
+  blocks(): Blk[] {
+    const f = this.fx, out: Blk[] = [];
+    if (f.slow) out.push({ kind: "slow", i: 0, a: f.slow.a, b: f.slow.b, label: `${tr("Ralenti") ?? "Ralenti"} ${fmtX(f.slow.k)}`, color: "#ff9f1a" });
+    if (f.zoom) out.push({ kind: "zoom", i: 0, a: f.zoom.a, b: f.zoom.b, label: `${tr("Zoom") ?? "Zoom"} ${fmtX(f.zoom.z)}`, color: "#b46bff" });
+    f.blur.forEach((b, i) => out.push({ kind: "blur", i, a: b[4], b: b[5], label: `${tr("Flou") ?? "Flou"} ${i + 1}`, color: "#3d9bff" }));
+    return out;
+  }
 
-  setFx(k: "slow" | "zoom", v: number) {
-    if (v !== 1 && !this.passageOn()) {
-      // premier effet : passage de 2 s autour de la tête de lecture
-      const t = this.video.currentTime;
-      this.fx.a = Math.max(this.tin, Math.min(t - 1, this.tout - 2));
-      this.fx.b = Math.min(this.tout, this.fx.a + 2);
-    }
-    this.fx[k] = v;
-    this.commit();
-    this.fxChanged();
+  isSel(k: string, i = 0) { const s = this.sel; return !!s && s.kind === k && (s.kind !== "blur" || s.i === i); }
+
+  /** Un nouvel effet arrive à la tête de lecture, choisi, prêt à être ajusté. */
+  addFx(kind: "blur" | "slow" | "zoom") {
+    const len = kind === "blur" ? 3 : 2;
+    let a = Math.max(this.tin, Math.min(this.video.currentTime, this.tout - 0.5));
+    const b = Math.min(this.dur, a + len);
+    a = Math.max(0, Math.min(a, b - 0.3));
+    if (kind === "slow") { if (!this.fx.slow) this.fx.slow = { a, b, k: 0.5 }; this.sel = { kind }; }
+    else if (kind === "zoom") { if (!this.fx.zoom) this.fx.zoom = { a, b, z: 2, cx: 0.5, cy: 0.5 }; this.sel = { kind }; }
+    else { this.fx.blur.push([0.35, 0.35, 0.3, 0.25, a, b]); this.sel = { kind, i: this.fx.blur.length - 1 }; }
+    this.video.pause();
+    this.commit(); this.fxChanged();
+  }
+
+  deleteSel() {
+    const s = this.sel;
+    if (!s) return false;
+    if (s.kind === "blur") this.fx.blur.splice(s.i, 1);
+    else this.fx[s.kind] = null;
+    this.sel = null;
+    this.commit(); this.fxChanged();
+    return true;
   }
 
   fxChanged() {
-    const q = (s: string) => this.root.querySelector(s) as HTMLElement | null;
-    if (!q("#fx-slow")) return;
-    const f = this.fx;
-    q("#fx-slow")!.querySelectorAll<HTMLElement>("button").forEach((b) => b.classList.toggle("on", Number(b.dataset.v) === f.slow));
-    q("#fx-zoom")!.querySelectorAll<HTMLElement>("button").forEach((b) => b.classList.toggle("on", Number(b.dataset.v) === f.zoom));
-    q("#fx-pass")!.style.display = this.passageOn() ? "" : "none";
-    q("#fx-range")!.textContent = `${fmtTime(f.a)} → ${fmtTime(f.b)}`;
-    q("#fx-hint")!.style.display = f.zoom > 1 ? "" : "none";
-    q("#fx-addblur")!.classList.toggle("on", this.adding);
-    q("#fx-clrblur")!.style.display = f.blur.length ? "" : "none";
-    q("#fx-blurinfo")!.innerHTML = this.adding
-      ? "<span>Trace un rectangle sur la vidéo, à l'endroit à cacher.</span>"
-      : f.blur.length ? "<span>Place la tête de lecture puis Début / Fin pour choisir quand chaque zone est floutée.</span>" : "<span>Cache le chat, un pseudo ou une info perso.</span>";
-    const list = q("#fx-blurlist")!;
-    list.replaceChildren(...f.blur.map((b, i) => {
-      const row = document.createElement("div");
-      row.className = "fx-zone" + (i === this.selBlur ? " sel" : "");
-      row.innerHTML = `<b>${i + 1}</b><span class="small">${fmtTime(b[4])} → ${fmtTime(b[5])}</span>
-        <button class="txtbtn" data-k="a" title="La zone est floutée à partir de la tête de lecture">${icon("markin", 14)}<span>Début</span></button>
-        <button class="txtbtn" data-k="b" title="La zone n'est plus floutée à partir de la tête de lecture">${icon("markout", 14)}<span>Fin</span></button>
-        <button class="iconbtn" data-k="x" title="Enlever cette zone floue">${icon("close", 14)}</button>`;
-      row.onclick = (ev) => {
-        const k = (ev.target as HTMLElement).closest<HTMLElement>("[data-k]")?.dataset.k;
-        if (k === "a" || k === "b") return this.setBlurTime(i, k === "b");
-        if (k === "x") { f.blur.splice(i, 1); this.selBlur = -1; this.commit(); return this.fxChanged(); }
-        this.selBlur = i; this.seek(b[4]); this.fxChanged();
-      };
-      return row;
-    }));
-    q("#ed-ov")!.classList.toggle("adding", this.adding);
+    const box = this.root.querySelector("#fx-props") as HTMLElement | null;
+    if (!box) return;
+    const f = this.fx, s = this.sel;
+    if (s?.kind === "blur" && !f.blur[s.i]) this.sel = null;
+    if (s && s.kind !== "blur" && !f[s.kind]) this.sel = null;
+    this.root.querySelectorAll<HTMLElement>(".fx-tile").forEach((t) => t.classList.toggle("on", !!this.sel && this.sel.kind === t.dataset.add));
+    const seg = (vals: [number, string][], cur: number) => `<div class="seg">${vals.map(([v, l]) => `<button data-v="${v}" class="${v === cur ? "on" : ""}">${l}</button>`).join("")}</div>`;
+    const del = `<button class="btn" id="fx-del" style="margin:0">${icon("trash", 16)}<span>Enlever</span></button>`;
+    const range = (a: number, b: number) => `<span class="small">${fmtTime(a)} → ${fmtTime(b)}</span>`;
+    const cur = this.sel;
+    if (!cur) {
+      box.innerHTML = `<div class="small">${this.blocks().length
+        ? "<span>Clique sur un effet de la frise pour le régler. Glisse-le pour le déplacer, tire ses bords pour changer sa durée.</span>"
+        : "<span>Ajoute un effet : il apparaît sur la frise, à la tête de lecture. Glisse-le pour le déplacer, tire ses bords pour changer sa durée.</span>"}</div>`;
+    } else if (cur.kind === "slow") {
+      const v = f.slow!;
+      box.innerHTML = `<div class="fx-head"><b>${icon("slow", 16)}<span>Ralenti</span></b>${range(v.a, v.b)}</div>
+        <div class="fxrow">${seg([[0.75, "×0,75"], [0.5, "×0,5"], [0.25, "×0,25"]], v.k)}</div>
+        <div class="small">Le son de ce passage est ralenti aussi.</div><div class="fxrow">${del}</div>`;
+      box.querySelectorAll<HTMLElement>(".seg button").forEach((b) => (b.onclick = () => { v.k = Number(b.dataset.v); this.commit(); this.fxChanged(); }));
+    } else if (cur.kind === "zoom") {
+      const v = f.zoom!;
+      box.innerHTML = `<div class="fx-head"><b>${icon("zoom", 16)}<span>Zoom</span></b>${range(v.a, v.b)}</div>
+        <div class="fxrow">${seg([[1.5, "×1,5"], [2, "×2"], [3, "×3"]], v.z)}</div>
+        <div class="small">Clique sur la vidéo pour choisir le centre du zoom.</div><div class="fxrow">${del}</div>`;
+      box.querySelectorAll<HTMLElement>(".seg button").forEach((b) => (b.onclick = () => { v.z = Number(b.dataset.v); this.commit(); this.fxChanged(); }));
+    } else {
+      const v = f.blur[cur.i];
+      box.innerHTML = `<div class="fx-head"><b>${icon("blur", 16)}<span>Flou</span> ${cur.i + 1}</b>${range(v[4], v[5])}</div>
+        <div class="small">Déplace la zone sur la vidéo, tire son coin pour changer sa taille.</div><div class="fxrow">${del}</div>`;
+    }
+    box.querySelector<HTMLElement>("#fx-del")?.addEventListener("click", () => this.deleteSel());
+    this.layoutTl();
     this.renderOverlay();
     this.applyPreview();
     this.draw();
     this.updatePlan();
+  }
+
+  /** Hauteur de la frise : une ligne par effet au-dessus des images. */
+  fxH() { return Math.max(1, this.blocks().length) * FX_ROW + 4; }
+  fy() { return RULER_H + this.fxH(); }
+
+  layoutTl() {
+    const h = this.root.querySelector("#ed-fxhead") as HTMLElement | null;
+    if (h) h.style.height = `${this.fxH()}px`;
+    if (this.canvas) this.canvas.style.height = `${this.fy() + FRAMES_H + 6 + LANE_H * Math.max(1, this.names.length) + 4}px`;
   }
 
   /** Le calque des effets suit exactement l'image (bandes noires exclues). */
@@ -474,62 +485,63 @@ class Editor {
     const pct = (b: number[]) => ({ left: `${b[0] * 100}%`, top: `${b[1] * 100}%`, width: `${b[2] * 100}%`, height: `${b[3] * 100}%` });
     this.fx.blur.forEach((b, i) => {
       const d = document.createElement("div");
-      d.className = "fx-box" + (i === this.selBlur ? " sel" : "");
+      d.className = "fx-box" + (this.isSel("blur", i) ? " sel" : "");
       d.dataset.i = String(i);
       Object.assign(d.style, pct(b));
-      const n = document.createElement("span");
-      n.className = "fx-n"; n.textContent = String(i + 1);
-      d.append(n);
-      const x = document.createElement("button");
-      x.className = "fx-x";
-      x.title = "Enlever cette zone floue";
-      x.innerHTML = icon("close", 14);
-      x.onclick = (e) => { e.stopPropagation(); this.fx.blur.splice(i, 1); this.selBlur = -1; this.commit(); this.fxChanged(); };
-      d.append(x);
+      d.innerHTML = `<span class="fx-n">${i + 1}</span><button class="fx-x" title="Enlever cette zone floue">${icon("close", 14)}</button><span class="fx-rs"></span>`;
+      d.querySelector<HTMLElement>(".fx-x")!.onclick = (e) => { e.stopPropagation(); this.sel = { kind: "blur", i }; this.deleteSel(); };
+      d.onmousedown = (e) => {
+        if ((e.target as HTMLElement).closest(".fx-x")) return;
+        e.preventDefault(); e.stopPropagation();
+        this.video.pause();
+        const resize = (e.target as HTMLElement).classList.contains("fx-rs");
+        const r = ov.getBoundingClientRect(), x0 = e.clientX, y0 = e.clientY, s0 = [...b];
+        if (!this.isSel("blur", i)) { this.sel = { kind: "blur", i }; this.fxChanged(); }
+        const el = ov.querySelector<HTMLElement>(`.fx-box[data-i="${i}"]`)!;
+        const mv = (ev: MouseEvent) => {
+          const dx = (ev.clientX - x0) / r.width, dy = (ev.clientY - y0) / r.height;
+          if (resize) { b[2] = Math.max(0.03, Math.min(1 - b[0], s0[2] + dx)); b[3] = Math.max(0.03, Math.min(1 - b[1], s0[3] + dy)); }
+          else { b[0] = Math.max(0, Math.min(1 - b[2], s0[0] + dx)); b[1] = Math.max(0, Math.min(1 - b[3], s0[1] + dy)); }
+          Object.assign(el.style, pct(b));
+        };
+        const up = () => { removeEventListener("mousemove", mv); removeEventListener("mouseup", up); this.commit(); };
+        addEventListener("mousemove", mv); addEventListener("mouseup", up);
+      };
       ov.append(d);
     });
-    if (this.fx.zoom > 1) {
-      const w = 1 / this.fx.zoom, x = Math.max(0, Math.min(1 - w, this.fx.cx - w / 2)), y = Math.max(0, Math.min(1 - w, this.fx.cy - w / 2));
-      const z = document.createElement("div");
-      z.className = "fx-zoomarea";
-      Object.assign(z.style, pct([x, y, w, w]));
-      ov.append(z);
+    const z = this.fx.zoom;
+    if (z && this.isSel("zoom")) {
+      const w = 1 / z.z, x = Math.max(0, Math.min(1 - w, z.cx - w / 2)), y = Math.max(0, Math.min(1 - w, z.cy - w / 2));
+      const a = document.createElement("div");
+      a.className = "fx-zoomarea";
+      Object.assign(a.style, pct([x, y, w, w]));
+      ov.append(a);
     }
+    this.blurVisibility();
   }
 
-  /** Aperçu en direct : zoom pendant le passage (avec départ et fin en douceur), ralenti, son coupé pendant le ralenti. */
+  /** Aperçu en direct : zoom (départ et fin en douceur) et ralenti pendant leur bloc. */
   applyPreview() {
     const st = this.root.querySelector("#ed-stage") as HTMLElement | null, ov = this.root.querySelector("#ed-ov") as HTMLElement | null;
     if (!st || !ov || !this.video) return;
-    const f = this.fx, t = this.video.currentTime, inP = this.passageOn() && t >= f.a && t <= f.b;
+    const t = this.video.currentTime, zf = this.fx.zoom, sl = this.fx.slow;
     let z = 1;
-    if (f.zoom > 1 && inP) {
-      const r = Math.max(0, Math.min(1, Math.min(t - f.a, f.b - t) / 0.35)), e = r * r * (3 - 2 * r);
-      z = 1 + (f.zoom - 1) * e;
+    if (zf && t >= zf.a && t <= zf.b) {
+      const r = Math.max(0, Math.min(1, Math.min(t - zf.a, zf.b - t) / 0.35)), e = r * r * (3 - 2 * r);
+      z = 1 + (zf.z - 1) * e;
     }
-    if (z > 1.005) {
-      const w = 1 / z, x = Math.max(0, Math.min(1 - w, f.cx - w / 2)), y = Math.max(0, Math.min(1 - w, f.cy - w / 2));
+    if (z > 1.005 && zf) {
+      const w = 1 / z, x = Math.max(0, Math.min(1 - w, zf.cx - w / 2)), y = Math.max(0, Math.min(1 - w, zf.cy - w / 2));
       const L = ov.offsetLeft, T = ov.offsetTop, Wc = ov.offsetWidth, Hc = ov.offsetHeight, k = 1 - 1 / z;
       st.style.transformOrigin = `${(L + x * Wc) / k}px ${(T + y * Hc) / k}px`;
       st.style.transform = `scale(${z})`;
     } else st.style.transform = "";
     st.classList.toggle("zoomed", z > 1.005);
-    const rate = f.slow < 1 && inP ? f.slow : 1;
+    const rate = sl && t >= sl.a && t <= sl.b ? sl.k : 1;
     if (this.video.playbackRate !== rate) this.video.playbackRate = rate;
   }
 
-  /** Début ou fin d'une zone floue à la tête de lecture. */
-  setBlurTime(i: number, end: boolean) {
-    const b = this.fx.blur[i];
-    if (!b) return;
-    const t = this.video.currentTime;
-    if (end) { b[5] = Math.max(t, 0.1); if (b[4] > b[5] - 0.1) b[4] = Math.max(0, b[5] - 1); }
-    else { b[4] = t; if (b[5] < t + 0.1) b[5] = Math.min(this.dur, t + 1); }
-    this.selBlur = i;
-    this.commit(); this.fxChanged();
-  }
-
-  /** Une zone floue n'est visible sur l'aperçu que pendant sa durée. */
+  /** Une zone floue n'est floutée sur l'aperçu que pendant son bloc (la zone choisie reste visible). */
   blurVisibility() {
     const t = this.video?.currentTime ?? 0;
     this.root.querySelectorAll<HTMLElement>("#ed-ov .fx-box[data-i]").forEach((d) => {
@@ -696,33 +708,101 @@ class Editor {
   }
 
   // ---------------------------------------------------------------- frise
-  x2t(x: number) { return Math.max(0, Math.min(this.dur, (x / this.canvas.clientWidth) * this.dur)); }
-  t2x(t: number) { return (t / this.dur) * this.canvas.clientWidth; }
+  /** pixels par seconde avec le zoom de la frise */
+  pps() { return (this.canvas.clientWidth * this.tz) / Math.max(0.1, this.dur); }
+  clampView() { this.t0 = Math.max(0, Math.min(this.t0, this.dur - this.dur / this.tz)); }
+  x2t(x: number) { return Math.max(0, Math.min(this.dur, this.t0 + x / this.pps())); }
+  t2x(t: number) { return (t - this.t0) * this.pps(); }
 
-  hit(e: MouseEvent): "in" | "out" | null {
-    const r = this.canvas.getBoundingClientRect(), x = e.clientX - r.left;
-    if (Math.abs(x - this.t2x(this.tin)) < 8) return "in";
-    if (Math.abs(x - this.t2x(this.tout)) < 8) return "out";
+  zoomTl(f: number, atX = this.t2x(this.video?.currentTime ?? 0)) {
+    const t = this.x2t(atX);
+    this.tz = Math.max(1, Math.min(40, this.tz * f));
+    this.t0 = t - atX / this.pps();
+    this.clampView();
+    this.draw();
+  }
+
+  tlWheel(e: WheelEvent) {
+    e.preventDefault();
+    const x = e.clientX - this.canvas.getBoundingClientRect().left;
+    if (e.ctrlKey) return this.zoomTl(e.deltaY < 0 ? 1.25 : 0.8, x);
+    if (this.tz <= 1) return;
+    this.t0 += ((e.deltaX || e.deltaY) / this.pps()) * 0.8;
+    this.clampView();
+    this.draw();
+  }
+
+  /** Ce qui est sous la souris : poignée de découpe, bord ou corps d'un bloc d'effet. */
+  hitAt(x: number, y: number): null | { kind: string; i: number; edge: "a" | "b" | "move" } {
+    if (y >= RULER_H && y < this.fy()) {
+      const row = Math.floor((y - RULER_H - 2) / FX_ROW), bl = this.blocks()[row];
+      if (!bl) return null;
+      const xa = this.t2x(bl.a), xb = this.t2x(bl.b);
+      if (x < xa - 6 || x > xb + 6) return null;
+      const edge = Math.abs(x - xa) < 8 ? "a" : Math.abs(x - xb) < 8 ? "b" : "move";
+      return { kind: bl.kind, i: bl.i, edge };
+    }
+    if (y >= this.fy()) {
+      if (Math.abs(x - this.t2x(this.tin)) < 10) return { kind: "in", i: 0, edge: "a" };
+      if (Math.abs(x - this.t2x(this.tout)) < 10) return { kind: "out", i: 0, edge: "b" };
+    }
     return null;
   }
 
   tlHover(e: MouseEvent) {
-    if (this.drag) return;
-    this.canvas.style.cursor = this.hit(e) ? "ew-resize" : "pointer";
+    if (this.drag || this.tlDrag) return;
+    const r = this.canvas.getBoundingClientRect(), h = this.hitAt(e.clientX - r.left, e.clientY - r.top);
+    this.canvas.style.cursor = !h ? "pointer" : h.edge === "move" ? "grab" : "ew-resize";
+  }
+
+  /** Lit et écrit le début / la fin d'un bloc. */
+  span(kind: string, i: number): [number, number] {
+    const f = this.fx;
+    if (kind === "slow") return [f.slow!.a, f.slow!.b];
+    if (kind === "zoom") return [f.zoom!.a, f.zoom!.b];
+    return [f.blur[i][4], f.blur[i][5]];
+  }
+  setSpan(kind: string, i: number, a: number, b: number) {
+    const f = this.fx;
+    if (kind === "slow") { f.slow!.a = a; f.slow!.b = b; }
+    else if (kind === "zoom") { f.zoom!.a = a; f.zoom!.b = b; }
+    else { f.blur[i][4] = a; f.blur[i][5] = b; }
   }
 
   tlDown(e: MouseEvent) {
-    const r = this.canvas.getBoundingClientRect();
-    this.drag = this.hit(e) ?? "head";
+    const r = this.canvas.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+    const h = this.hitAt(x, y);
     const wasPlaying = !this.video.paused;
+    if (h && h.kind !== "in" && h.kind !== "out") {
+      // bloc d'effet : le choisir, puis le déplacer ou l'étirer
+      this.video.pause();
+      this.sel = h.kind === "blur" ? { kind: "blur", i: h.i } : { kind: h.kind as "slow" | "zoom" };
+      const [a, b] = this.span(h.kind, h.i);
+      this.tlDrag = { ...h, off: this.x2t(x) - a, len: b - a };
+      this.fxChanged();
+      this.canvas.style.cursor = h.edge === "move" ? "grabbing" : "ew-resize";
+      const move = (ev: MouseEvent) => {
+        const d = this.tlDrag!, t = this.x2t(ev.clientX - r.left), [a0, b0] = this.span(d.kind, d.i);
+        if (d.edge === "move") { const na = Math.max(0, Math.min(this.dur - d.len, t - d.off)); this.setSpan(d.kind, d.i, na, na + d.len); this.seek(na); }
+        else if (d.edge === "a") { const na = Math.max(0, Math.min(t, b0 - 0.3)); this.setSpan(d.kind, d.i, na, b0); this.seek(na); }
+        else { const nb = Math.min(this.dur, Math.max(t, a0 + 0.3)); this.setSpan(d.kind, d.i, a0, nb); this.seek(nb); }
+        this.draw();
+      };
+      const up = () => {
+        removeEventListener("mousemove", move); removeEventListener("mouseup", up);
+        this.tlDrag = null; this.commit(); this.fxChanged();
+      };
+      addEventListener("mousemove", move); addEventListener("mouseup", up);
+      return;
+    }
+    if (!h && y >= RULER_H && y < this.fy() && this.sel) { this.sel = null; this.fxChanged(); }
+    this.drag = h?.kind === "in" ? "in" : h?.kind === "out" ? "out" : "head";
     if (this.drag !== "head") this.video.pause();
     const move = (ev: MouseEvent) => {
       const t = this.x2t(ev.clientX - r.left);
       if (this.drag === "in") { this.tin = Math.min(t, this.tout - 0.3); this.seek(this.tin); this.changed(); }
       else if (this.drag === "out") { this.tout = Math.max(t, this.tin + 0.3); this.seek(this.tout); this.changed(); }
-      else {
-        this.seek(t);
-      }
+      else this.seek(t);
     };
     const up = () => {
       removeEventListener("mousemove", move);
@@ -746,34 +826,70 @@ class Editor {
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, W, H);
     const css = getComputedStyle(document.documentElement);
-    const accent = css.getPropertyValue("--accent").trim(), muted = css.getPropertyValue("--muted").trim();
-    const border = css.getPropertyValue("--border").trim();
+    const muted = css.getPropertyValue("--muted").trim(), border = css.getPropertyValue("--border").trim();
+    // pendant la lecture, la frise zoomée suit la tête de lecture
+    if (this.video && !this.video.paused && this.tz > 1) {
+      const xp = this.t2x(this.video.currentTime);
+      if (xp > W - 30 || xp < 0) { this.t0 = this.video.currentTime - (W * 0.15) / this.pps(); this.clampView(); }
+    }
+    const pps = this.pps(), FY = this.fy();
     // règle
     g.fillStyle = muted;
     g.font = "10px Segoe UI";
-    const steps = [1, 2, 5, 10, 15, 30, 60, 120];
-    const step = steps.find((s) => (W / this.dur) * s >= 60) ?? 300;
-    for (let t = 0; t <= this.dur; t += step) {
+    const steps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120];
+    const step = steps.find((s) => pps * s >= 64) ?? 300;
+    for (let t = Math.floor(this.t0 / step) * step; t <= this.dur; t += step) {
       const x = this.t2x(t);
+      if (x > W) break;
+      if (x < -40) continue;
       g.fillRect(x, RULER_H - 7, 1, 6);
-      g.fillText(fmtTime(t).replace(/\.\d$/, ""), x + 3, 11);
+      g.fillText(step < 1 ? fmtTime(t) : fmtTime(t).replace(/\.\d$/, ""), x + 3, 11);
     }
+    // effets : un bloc par ligne
+    const bl = this.blocks();
+    g.fillStyle = "rgba(255,255,255,.025)";
+    g.fillRect(0, RULER_H, W, this.fxH());
+    if (!bl.length) {
+      g.fillStyle = muted; g.font = "11px Segoe UI";
+      g.fillText(tr("Les effets ajoutés apparaissent ici") ?? "Les effets ajoutés apparaissent ici", 8, RULER_H + 15);
+    }
+    g.font = "600 11px Segoe UI";
+    bl.forEach((b, row) => {
+      const xa = this.t2x(b.a), xb = this.t2x(b.b), y = RULER_H + 2 + row * FX_ROW, w = Math.max(4, xb - xa), sel = this.isSel(b.kind, b.i);
+      g.globalAlpha = sel ? 1 : 0.78;
+      g.fillStyle = b.color;
+      g.beginPath(); g.roundRect(xa, y, w, FX_ROW - 3, 5); g.fill();
+      g.globalAlpha = 1;
+      if (sel) {
+        g.strokeStyle = "#fff"; g.lineWidth = 2;
+        g.beginPath(); g.roundRect(xa + 1, y + 1, w - 2, FX_ROW - 5, 4); g.stroke();
+        g.fillStyle = "#fff";
+        g.fillRect(xa + 3, y + 5, 2, FX_ROW - 13); g.fillRect(xb - 5, y + 5, 2, FX_ROW - 13);
+      }
+      const lx = Math.max(xa, 0);
+      g.save(); g.beginPath(); g.rect(lx + 8, y, Math.max(0, xb - lx - 14), FX_ROW); g.clip();
+      g.fillStyle = "#fff"; g.fillText(b.label, lx + 9, y + 13);
+      g.restore();
+    });
     // images
-    const fy = RULER_H;
     g.fillStyle = "#000";
-    g.fillRect(0, fy, W, FRAMES_H);
+    g.fillRect(0, FY, W, FRAMES_H);
     if (this.frames.length) {
-      const fw = W / this.frames.length;
+      const fw = (this.dur / this.frames.length) * pps;
       this.frames.forEach((im, i) => {
-        if (!im.complete || !im.naturalWidth) return;
-        const ar = im.naturalWidth / im.naturalHeight, sw = Math.min(im.naturalWidth, (fw / FRAMES_H) * im.naturalHeight);
-        g.drawImage(im, (im.naturalWidth - sw) / 2, 0, sw, im.naturalHeight, i * fw, fy, fw + 0.5, FRAMES_H);
-        void ar;
+        const x = this.t2x((i * this.dur) / this.frames.length);
+        if (x > W || x + fw < 0 || !im.complete || !im.naturalWidth) return;
+        // on garde la forme de l'image : rognée au milieu si la case est plus étroite, répétée si elle est plus large
+        const cw = Math.min(fw, (FRAMES_H * im.naturalWidth) / im.naturalHeight);
+        for (let k = 0; k * cw < fw; k++) {
+          const w = Math.min(cw, fw - k * cw), sw = (w / FRAMES_H) * im.naturalHeight;
+          g.drawImage(im, (im.naturalWidth - sw) / 2, 0, sw, im.naturalHeight, x + k * cw, FY, w + 0.5, FRAMES_H);
+        }
       });
     }
     // pistes
     this.names.forEach((n, i) => {
-      const y = RULER_H + FRAMES_H + 6 + i * LANE_H;
+      const y = FY + FRAMES_H + 6 + i * LANE_H;
       g.fillStyle = "rgba(255,255,255,.03)";
       g.fillRect(0, y + 3, W, LANE_H - 6);
       const p = this.peaks[i];
@@ -782,7 +898,7 @@ class Editor {
       g.fillStyle = col;
       g.globalAlpha = v <= 0.001 ? 0.18 : 0.85;
       for (let x = 0; x < W; x++) {
-        const k = Math.floor((x / W) * p.length);
+        const k = Math.min(p.length - 1, Math.floor((this.x2t(x) / this.dur) * p.length));
         const h = Math.max(0.5, Math.min(1, p[k] * Math.max(v, 0.15)) * amp);
         g.fillRect(x, mid - h, 1, h * 2);
       }
@@ -790,41 +906,33 @@ class Editor {
       g.fillStyle = border;
       g.fillRect(0, y + LANE_H - 1, W, 1);
     });
-    // passage des effets
-    if (this.passageOn() && this.fx.b > this.fx.a) {
-      const xa = this.t2x(this.fx.a), xb = this.t2x(this.fx.b);
-      g.fillStyle = "rgba(255,176,32,.16)";
-      g.fillRect(xa, RULER_H, xb - xa, H - RULER_H);
-      g.fillStyle = "#ffb020";
-      g.fillRect(xa, RULER_H, xb - xa, 3);
-      const lbl = [this.fx.slow < 1 ? `${tr("Ralenti") ?? "Ralenti"} ${fmtX(this.fx.slow)}` : "", this.fx.zoom > 1 ? `${tr("Zoom") ?? "Zoom"} ${fmtX(this.fx.zoom)}` : ""].filter(Boolean).join(" · ");
-      g.font = "600 10px Segoe UI";
-      g.fillText(lbl, xa + 4, RULER_H + 14);
+    // passages ralenti / zoom visibles sur les images
+    for (const b of bl) {
+      if (b.kind === "blur") continue;
+      const xa = this.t2x(b.a), xb = this.t2x(b.b);
+      g.fillStyle = b.color; g.globalAlpha = 0.14;
+      g.fillRect(xa, FY, xb - xa, FRAMES_H);
+      g.globalAlpha = 1;
     }
-    // durée de chaque zone floue : une barre bleue numérotée sous les images
-    g.font = "700 9px Segoe UI";
-    this.fx.blur.forEach((b, i) => {
-      const xa = this.t2x(b[4]), xb = this.t2x(b[5]), y = RULER_H + FRAMES_H - 12 - i * 12;
-      if (y < RULER_H + 18) return;
-      g.fillStyle = i === this.selBlur ? "rgba(90,170,255,.95)" : "rgba(90,170,255,.6)";
-      g.beginPath(); g.roundRect(xa, y, Math.max(2, xb - xa), 10, 3); g.fill();
-      g.fillStyle = "#fff";
-      if (xb - xa > 26) g.fillText(`${tr("Flou") ?? "Flou"} ${i + 1}`, xa + 4, y + 8);
-    });
-    // hors sélection assombri
-    const xi = this.t2x(this.tin), xo = this.t2x(this.tout);
+    // découpe : hors du clip assombri, le clip gardé encadré avec deux poignées
+    const xi = this.t2x(this.tin), xo = this.t2x(this.tout), cut = this.tin > 0.01 || this.tout < this.dur - 0.01;
     g.fillStyle = "rgba(0,0,0,.62)";
-    g.fillRect(0, RULER_H, xi, H - RULER_H);
-    g.fillRect(xo, RULER_H, W - xo, H - RULER_H);
-    // poignées
-    g.fillStyle = accent;
-    for (const x of [xi, xo]) {
-      g.fillRect(x - 1.5, RULER_H, 3, H - RULER_H);
-      g.beginPath();
-      g.roundRect(x - 5, RULER_H + FRAMES_H / 2 - 12, 10, 24, 3);
-      g.fill();
+    g.fillRect(0, FY, Math.max(0, xi), H - FY);
+    g.fillRect(xo, FY, Math.max(0, W - xo), H - FY);
+    g.strokeStyle = "#fff"; g.lineWidth = 2;
+    g.beginPath(); g.roundRect(xi + 1, FY + 1, xo - xi - 2, FRAMES_H - 2, 4); g.stroke();
+    for (const [x, left] of [[xi, true], [xo, false]] as [number, boolean][]) {
+      const hx = left ? x : x - 12;
+      g.fillStyle = "#fff";
+      g.beginPath(); g.roundRect(hx, FY, 12, FRAMES_H, left ? [5, 0, 0, 5] : [0, 5, 5, 0]); g.fill();
+      g.fillStyle = "#222";
+      g.fillRect(hx + 4.5, FY + FRAMES_H / 2 - 8, 1.2, 16); g.fillRect(hx + 6.8, FY + FRAMES_H / 2 - 8, 1.2, 16);
     }
-    g.fillRect(xi, RULER_H - 2, xo - xi, 2);
+    if (cut) {
+      g.fillStyle = "#fff"; g.font = "600 10px Segoe UI";
+      const lbl = `${(this.tout - this.tin).toFixed(1)} s`, tw = g.measureText(lbl).width;
+      if (xo - xi > tw + 40) { g.fillStyle = "rgba(0,0,0,.6)"; g.fillRect(xi + 16, FY + FRAMES_H - 16, tw + 8, 13); g.fillStyle = "#fff"; g.fillText(lbl, xi + 20, FY + FRAMES_H - 6); }
+    }
     // tête de lecture
     if (this.video) {
       const xp = this.t2x(this.video.currentTime);
@@ -832,6 +940,11 @@ class Editor {
       g.fillRect(xp - 1, 0, 2, H);
       g.beginPath();
       g.moveTo(xp - 6, 0); g.lineTo(xp + 6, 0); g.lineTo(xp, 8); g.closePath(); g.fill();
+    }
+    // barre de défilement quand la frise est zoomée
+    if (this.tz > 1) {
+      g.fillStyle = "rgba(255,255,255,.25)";
+      g.beginPath(); g.roundRect((this.t0 / this.dur) * W, H - 4, Math.max(20, W / this.tz), 3, 2); g.fill();
     }
   }
 
@@ -898,7 +1011,8 @@ class Editor {
       priority: cfg.discord_priority === "smooth" ? "smooth" : "sharp", sharpen: !!cfg.sharpen, codec: "h264", cq: 18,
       effects: {
         blur: this.fx.blur,
-        passage: this.passageOn() ? { a: this.fx.a, b: this.fx.b, speed: this.fx.slow, zoom: this.fx.zoom, cx: this.fx.cx, cy: this.fx.cy } : null,
+        passage: this.fx.slow ? { a: this.fx.slow.a, b: this.fx.slow.b, speed: this.fx.slow.k, zoom: 1 } : null,
+        zoom: this.fx.zoom ? { a: this.fx.zoom.a, b: this.fx.zoom.b, speed: 1, zoom: this.fx.zoom.z, cx: this.fx.zoom.cx, cy: this.fx.zoom.cy } : null,
       },
     };
   }
@@ -949,7 +1063,9 @@ class Editor {
       $("#ed-rshow").onclick = () => revealItemInDir(out);
       $("#ed-rsend").style.display = ctx.cfg().discord_webhook ? "" : "none";
       $("#ed-rsend").onclick = () => sendToChannel(out, ctx.toast);
-      ctx.toast("Prêt : fais Ctrl+V dans Discord");
+      // export Discord avec un salon choisi : on l'ouvre directement
+      if (preset === "discord" && isChannelLink(ctx.cfg().discord_webhook ?? "")) await openChannelWith(out, ctx.toast);
+      else ctx.toast("Prêt : fais Ctrl+V dans Discord");
       ctx.onChanged();
     } catch (e) {
       if (this.closed) return;
@@ -1114,6 +1230,8 @@ class Editor {
     const k = e.key, ctrl = e.ctrlKey, frame = 1 / (this.info.fps || 60);
     const act: Record<string, () => void> = {
       " ": () => this.togglePlay(),
+      Delete: () => { this.deleteSel(); },
+      Backspace: () => { this.deleteSel(); },
       i: () => this.markIn(), I: () => this.markIn(), o: () => this.markOut(), O: () => this.markOut(),
       ArrowLeft: () => this.seek(this.video.currentTime - (e.shiftKey ? 5 : 1)),
       ArrowRight: () => this.seek(this.video.currentTime + (e.shiftKey ? 5 : 1)),

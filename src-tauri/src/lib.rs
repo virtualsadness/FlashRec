@@ -440,6 +440,17 @@ fn discord_account() -> Option<discord::Account> {
     discord::current()
 }
 
+/// Ouvre un salon dans l'appli Discord (sinon dans le navigateur).
+#[tauri::command]
+fn open_discord_channel(app: AppHandle, link: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let (g, c) = webhook::channel(&link).ok_or("Ce lien n'est pas un lien de salon Discord : dans Discord, clic droit sur le salon → Copier le lien.")?;
+    app.opener()
+        .open_url(format!("discord://-/channels/{g}/{c}"), None::<&str>)
+        .or_else(|_| app.opener().open_url(format!("https://discord.com/channels/{g}/{c}"), None::<&str>))
+        .map_err(|e| format!("Impossible d'ouvrir Discord : {e}"))
+}
+
 #[tauri::command(async)]
 fn discord_login(app: AppHandle, core: State<Core>) -> Result<discord::Account, String> {
     let custom = core.cfg.get_str("discord_client_id");
@@ -725,7 +736,8 @@ pub fn run() {
                             height: None, fps: None, priority: "sharp".into(), sharpen: false, codec: "h264".into(), cq: 18,
                             effects: serde_json::from_value(serde_json::json!({
                                 "blur": [[0.0, 0.0, 0.4, 0.3, 0.0, 1.5], [0.55, 0.6, 0.4, 0.35, 1.5, 99.0]],
-                                "passage": { "a": d * 0.3, "b": d * 0.6, "speed": 0.5, "zoom": 2.0, "cx": 0.7, "cy": 0.6 }
+                                "passage": { "a": d * 0.3, "b": d * 0.6, "speed": 0.5 },
+                                "zoom": { "a": d * 0.7, "b": d * 0.95, "zoom": 2.0, "cx": 0.7, "cy": 0.6 }
                             })).unwrap(),
                         };
                         let t = std::time::Instant::now();
@@ -825,7 +837,7 @@ pub fn run() {
             create_folder, rename_folder, delete_folder, copy_to_folder, rename_clip, delete_clip, copy_clip,
             capture_sources, set_autostart, rec_sources, editor_open, editor_frames, export_plan, export_clip, save_edit,
             cancel_job, selftest_mode, selftest_log, discord_account, discord_login, discord_logout, presence_info, app_version, import_background, list_backgrounds, delete_background, selftest_mode_arg, captures_dir, list_captures, copy_capture, delete_capture, watch_audio,
-            make_montage, set_favorite, send_webhook
+            make_montage, set_favorite, send_webhook, open_discord_channel
         ])
         .run(tauri::generate_context!())
         .expect("impossible de lancer FlashRec");

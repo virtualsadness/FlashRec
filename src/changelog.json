@@ -1,5 +1,17 @@
 [
   {
+    "version": "2.2.1",
+    "date": "2026-12-12",
+    "title": "Nouvel éditeur façon montage",
+    "items": [
+      "Les effets sont des blocs sur la frise : glisse-les, tire leurs bords pour changer leur durée",
+      "Ralenti et zoom séparés, chacun sur son propre moment",
+      "Zones floues à déplacer et agrandir directement sur la vidéo",
+      "Découpe plus simple avec deux grosses poignées, et frise zoomable (Ctrl + molette)",
+      "Salon Discord : colle le lien du salon, FlashRec copie le clip et t'ouvre ce salon (Ctrl+V puis Entrée)"
+    ]
+  },
+  {
     "version": "2.2.0",
     "date": "2026-12-12",
     "title": "Effets, montage et partage",
