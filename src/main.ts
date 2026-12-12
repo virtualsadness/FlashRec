@@ -809,6 +809,12 @@ async function selftest() {
       document.querySelector("#autoclean")?.scrollIntoView({ block: "center" });
       return;
     }
+    if (arg === "recipelib") {
+      go("clips");
+      await new Promise((r) => setTimeout(r, 600));
+      [...document.querySelectorAll<HTMLElement>(".folder")].find((f) => f.querySelector("b")?.textContent === "edit")?.click();
+      return;
+    }
     if (arg === "lib") {
       const cards = [...document.querySelectorAll<HTMLElement>("#grid .clip")];
       cards[1]?.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true }));
@@ -830,6 +836,68 @@ async function selftest() {
     ed.seek(arg === "zoom" ? 3.0 : 0.3);
     await new Promise((r) => setTimeout(r, 800));
     ed.layoutTl?.();
+    if (arg.startsWith("recipe")) {
+      // montage sans copie : création, galerie, lecteur, réouverture, vraie vidéo
+      const log = (m: string) => invoke("selftest_log", { msg: m }).catch(() => {});
+      ed.tin = 1; ed.tout = 4.5; ed.commit();
+      await log(`modifié=${ed.modified()}`);
+      const ok = await ed.saveRecipe();
+      const rp: string = ed.recipePath;
+      await log(`recette=${ok} ${rp}`);
+      const rr = await invoke<any>("read_recipe", { path: rp });
+      await log("contenu=" + JSON.stringify(rr.recipe));
+      const list = await invoke<any[]>("list_clips", { folder: "edit" });
+      const m = list.find((c) => c.path === rp);
+      await log(`galerie : trouvé=${!!m} durée=${m?.duration?.toFixed(2)} taille=${m?.size} o src=${m?.src}`);
+      await log(`dépendants=${(await invoke<string[]>("clip_dependents", { path: dir + "\\edit\\nouveau.mp4" })).length}`);
+      await log(`modifié après enregistrement=${ed.modified()}`);
+      await closeEditor();
+      if (arg === "recipe") {
+        await invoke<[string, number]>("clip_thumb", { path: rp });
+        const m2 = (await invoke<any[]>("list_clips", { folder: "edit" })).find((c) => c.path === rp);
+        await openViewer(m2, [m2]);
+        await new Promise((r) => setTimeout(r, 1500));
+        const v = document.querySelector<HTMLVideoElement>("#wt-video")!;
+        v.pause(); v.currentTime = 3.0;
+        await new Promise((r) => setTimeout(r, 900));
+        await log(`lecteur : temps=${v.currentTime.toFixed(2)} affiché=${document.querySelector("#wt-time")?.textContent} zoom=${(document.querySelector("#wt-stage") as HTMLElement).style.transform} flous visibles=${[...document.querySelectorAll<HTMLElement>(".wt-blur")].filter((d) => d.style.display !== "none").length}`);
+      } else if (arg === "recipeed") {
+        openEditor(rp); go("editor");
+        for (let i = 0; i < 100 && !(edOf()?.info); i++) await new Promise((r) => setTimeout(r, 100));
+        await new Promise((r) => setTimeout(r, 1200));
+        const e2 = edOf();
+        await log(`rouvert : début=${e2.tin} fin=${e2.tout} flous=${e2.fx.blur.length} ralenti=${!!e2.fx.slow} zoom=${!!e2.fx.zoom} modifié=${e2.modified()}`);
+        e2.seek(3.0);
+      } else if (arg === "recipemisc") {
+        // renommer l'original (le montage suit), copier dans un dossier, assembler avec un montage
+        const src = dir + "\\edit\\nouveau.mp4";
+        const renamed = await invoke<string>("rename_clip", { path: src, name: "nouveau_renomme" });
+        const r2 = await invoke<any>("read_recipe", { path: rp }).catch((e) => ({ err: String(e) }));
+        await log(`renommé : source du montage=${r2.recipe?.source ?? r2.err}`);
+        await invoke<string>("rename_clip", { path: renamed, name: "nouveau" });
+        try { await invoke("create_folder", { name: "TestCopie" }); } catch { /* existe déjà */ }
+        const cp = await invoke<string>("copy_to_folder", { path: src, folder: "TestCopie" });
+        const cr = await invoke<string>("copy_to_folder", { path: rp, folder: "TestCopie" });
+        const inFolder = await invoke<any[]>("list_clips", { folder: "TestCopie" });
+        await log(`copie : vidéo=${cp} montage=${cr} dans le dossier=${inFolder.length} montage lisible=${!!inFolder.find((c) => c.path === cr)?.recipe}`);
+        try {
+          const out = await invoke<string>("make_montage", { paths: [rp, src] });
+          await log(`assemblage=${out}`);
+        } catch (err) { await log(`ERREUR assemblage ${err}`); }
+      } else if (arg === "recipelink") {
+        // copie liée dans un dossier, puis « Remplacer l'original » sur la copie : l'autre ne doit pas changer
+        const src = dir + "\\edit\\nouveau.mp4";
+        try { await invoke("create_folder", { name: "TestLien" }); } catch { /* existe */ }
+        const cp = await invoke<string>("copy_to_folder", { path: src, folder: "TestLien" });
+        const tracks = [{ index: 0, name: "Son", volume: 1 }];
+        await invoke<string>("save_edit", { path: cp, tIn: 1, tOut: 3, tracks, replace: true });
+        const a = await invoke<any[]>("list_clips", { folder: "edit" }), b = await invoke<any[]>("list_clips", { folder: "TestLien" });
+        await log(`lien : original=${a.find((c) => c.path === src)?.size} copie remplacée=${b.find((c) => c.path === cp)?.size}`);
+      } else if (arg === "recipebake") {
+        try { const out = await invoke<string>("bake_recipe", { path: rp }); await log(`vidéo=${out}`); } catch (err) { await log(`ERREUR bake ${err}`); }
+      }
+      return;
+    }
     if (arg === "drag") {
       await new Promise((r) => setTimeout(r, 300));
       const cv = ed.canvas as HTMLCanvasElement, r = cv.getBoundingClientRect(), fire = (t: string, x: number, y: number) =>

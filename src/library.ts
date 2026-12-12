@@ -1,7 +1,7 @@
 // Bibliothèque : clips, filtres, dossiers, menu clic droit, exports.
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { sendToChannel, dialog, _ed, isChannelLink, openChannelWith } from "./editor";
+import { sendToChannel, dialog, _ed, isChannelLink, openChannelWith, trashClip } from "./editor";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { icon } from "./icons";
 import { keyLabel } from "./main";
@@ -9,6 +9,8 @@ import { keyLabel } from "./main";
 export type Clip = {
   path: string; name: string; size: number; mtime: number; duration: number;
   apps: string[]; tracks: string[]; thumb: string; fav: boolean;
+  /** montage sans copie : sa recette et l'original qu'il lit */
+  recipe?: { t_in: number; t_out: number; volumes: number[]; effects: any } | null; src?: string;
 };
 type Folder = { name: string; count: number };
 
@@ -49,10 +51,11 @@ function card(c: Clip, exportMode = false): HTMLElement {
   el.className = "clip";
   el.dataset.path = c.path;
   el.draggable = !exportMode;
-  const sub = relTime(c.mtime) + (c.apps.length && !exportMode ? `  ·  ${c.apps.join(", ")}` : "") + `  ·  ${(c.size / 1e6).toFixed(0)} Mo`;
+  const sub = relTime(c.mtime) + (c.apps.length && !exportMode ? `  ·  ${c.apps.join(", ")}` : "") + (c.recipe ? "  ·  Montage sans copie" : `  ·  ${(c.size / 1e6).toFixed(0)} Mo`);
   el.innerHTML = `
     <div class="th">${c.thumb ? `<img src="${convertFileSrc(c.thumb)}" loading="lazy">` : ""}
       <div class="play">${icon("play", 20)}</div><span class="dur">${c.duration ? fmtDur(c.duration) : ""}</span>
+      ${c.recipe ? `<span class="recipe-badge" title="Montage sans copie : il lit l'original, il ne prend presque pas de place">${icon("layers", 12)}<span>Montage</span></span>` : ""}
       ${exportMode ? "" : `<button class="fav${c.fav ? " on" : ""}" title="${c.fav ? "Retirer des favoris" : "Favori : jamais supprimé par le nettoyage automatique"}">${icon(c.fav ? "starfill" : "star", 16)}</button>`}
       <div class="pick"><b></b></div></div>
     <div class="t">${esc(c.name)}</div><div class="s">${esc(sub)}</div>`;
@@ -90,10 +93,10 @@ function card(c: Clip, exportMode = false): HTMLElement {
   return el;
 }
 
-/** Copie le clip pour le coller dans Discord ; trop lourd : l'éditeur le compresse d'abord sous la limite. */
-async function shareDiscord(c: Clip) {
+/** Copie le clip pour le coller dans Discord ; trop lourd (ou montage) : l'éditeur le prépare d'abord sous la limite. */
+export async function shareDiscord(c: Clip) {
   const limit = (Number(ctx.cfg().discord_limit_mb) || 10) * 1e6 * 0.98;
-  if (c.size <= limit) {
+  if (!c.recipe && c.size <= limit) {
     if (isChannelLink(ctx.cfg().discord_webhook ?? "")) return openChannelWith(c.path, ctx.toast);
     return copyFile(c.path, "Copié : fais Ctrl+V dans Discord");
   }
@@ -142,14 +145,29 @@ function clipMenu(e: MouseEvent, c: Clip, exportMode: boolean) {
   }
   items.unshift(["discord", "Partager sur Discord (Ctrl+V)", () => shareDiscord(c)]);
   const target = ctx.cfg().discord_webhook ?? "";
-  if (target && !isChannelLink(target)) items.push(["send", "Envoyer dans le salon Discord", () => sendToChannel(c.path, ctx.toast)]);
-  items.push(["copy", "Copier le fichier", () => copyFile(c.path)]);
-  items.push(["folder", "Afficher dans l'explorateur", () => revealItemInDir(c.path)]);
+  if (c.recipe) {
+    items.push(["film", "Transformer en vraie vidéo", () => bake(c)]);
+    items.push(["folder", "Afficher l'original dans l'explorateur", () => revealItemInDir(c.src || c.path)]);
+  } else {
+    if (target && !isChannelLink(target)) items.push(["send", "Envoyer dans le salon Discord", () => sendToChannel(c.path, ctx.toast)]);
+    items.push(["copy", "Copier le fichier", () => copyFile(c.path)]);
+    items.push(["folder", "Afficher dans l'explorateur", () => revealItemInDir(c.path)]);
+  }
   items.push("-");
   items.push(["trash", "Mettre à la corbeille", async () => {
-    if (await invoke<boolean>("delete_clip", { path: c.path })) { ctx.toast("Mis à la corbeille"); refreshAll(); }
+    if (await trashClip(c.path)) { ctx.toast("Mis à la corbeille"); refreshAll(); }
   }, true]);
   menu(e.clientX, e.clientY, items);
+}
+
+/** Montage → vraie vidéo (prend alors de la place). */
+async function bake(c: Clip) {
+  ctx.toast("Création de la vidéo du montage…", 10000);
+  try {
+    await invoke<string>("bake_recipe", { path: c.path });
+    ctx.toast("Le montage est maintenant une vraie vidéo");
+    refreshAll();
+  } catch (e) { dialog("Impossible", String(e), [["ok", "OK", true]]); }
 }
 
 async function toggleFav(c: Clip) {

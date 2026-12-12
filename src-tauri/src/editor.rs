@@ -830,7 +830,7 @@ pub fn save_edit(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, t_in:
     // le lecteur peut encore tenir le fichier quelques instants : on réessaie
     let mut last = String::new();
     for _ in 0..20 {
-        match std::fs::rename(&tmp, &target).or_else(|_| std::fs::copy(&tmp, &target).map(|_| ()).and_then(|_| std::fs::remove_file(&tmp))) {
+        match put_file(&tmp, &target) {
             Ok(()) => {
                 last.clear();
                 break;
@@ -859,18 +859,35 @@ pub fn montage(app: &AppHandle, job: &Job, paths: &[PathBuf], quality: &str, roo
     if paths.len() < 2 {
         return Err("Choisis au moins deux clips.".into());
     }
-    let infos: Vec<MediaInfo> = paths.iter().map(|p| media_info(p).map_err(|e| format!("{} : {e}", p.file_name().unwrap_or_default().to_string_lossy()))).collect::<Result<_, _>>()?;
+    // un montage (recette) donne son passage, ses volumes et ses effets
+    let pieces: Vec<Piece> = paths
+        .iter()
+        .map(|p| {
+            if library::is_recipe(p) {
+                let r = library::read_recipe(p).ok_or_else(|| format!("{} : montage illisible", p.file_name().unwrap_or_default().to_string_lossy()))?;
+                let fx = if r.effects.is_null() { Effects::default() } else { serde_json::from_value(r.effects.clone()).unwrap_or_default() };
+                Ok(Piece { src: library::recipe_source(&r, root), t_in: r.t_in, t_out: r.t_out, volumes: r.volumes.clone(), fx })
+            } else {
+                Ok(Piece { src: p.clone(), t_in: 0.0, t_out: f64::MAX, volumes: Vec::new(), fx: Effects::default() })
+            }
+        })
+        .collect::<Result<_, String>>()?;
+    let infos: Vec<MediaInfo> = pieces.iter().map(|p| media_info(&p.src).map_err(|e| format!("{} : {e}", p.src.file_name().unwrap_or_default().to_string_lossy()))).collect::<Result<_, _>>()?;
     let first = &infos[0];
     let fps = first.fps.round().max(1.0);
     let q = crate::recorder::quality_q(quality).saturating_sub(2).max(12);
     let bits = bits_for_cq(first.width, first.height, fps, q);
-    let parts: Vec<Part> = paths.iter().zip(&infos).map(|(p, i)| Part { src: p, info: i, t_in: 0.0, t_out: i.duration, fx: None }).collect();
+    let parts: Vec<Part> = pieces.iter().zip(&infos).map(|(p, i)| Part { src: &p.src, info: i, t_in: p.t_in, t_out: p.t_out.min(i.duration), fx: Some(&p.fx) }).collect();
     let (dims, pk, lens) = encode_parts(app, job, &parts, (first.width, first.height, fps), bits, false, (2.0, 90.0), "Assemblage…", false)?;
     progress(app, 92.0, "Son…");
     let mut pcm: Vec<i16> = Vec::new();
-    for ((p, i), len) in paths.iter().zip(&infos).zip(&lens) {
+    for ((p, i), len) in pieces.iter().zip(&infos).zip(&lens) {
         let n = (len * 48_000.0).round() as usize * 2;
-        let mut a = mixed_audio(p, &vec![1.0; i.tracks.len()], i.tracks.len(), 0.0, i.duration)?.unwrap_or_default();
+        let mut vols = p.volumes.clone();
+        vols.resize(i.tracks.len(), 1.0);
+        let t_out = p.t_out.min(i.duration);
+        let map = TimeMap::new(p.t_in, t_out, Some(&p.fx));
+        let mut a = mixed_audio(&p.src, &vols, i.tracks.len(), p.t_in, t_out)?.map(|x| retime(x, &map, t_out - p.t_in)).unwrap_or_default();
         a.resize(n, 0);
         pcm.extend(a);
     }
@@ -881,6 +898,98 @@ pub fn montage(app: &AppHandle, job: &Job, paths: &[PathBuf], quality: &str, roo
     clip_index_set(&out, lens.iter().sum(), &["Son".to_string()]);
     progress(app, 100.0, "Terminé");
     Ok(out.to_string_lossy().to_string())
+}
+
+/// Vidéo de qualité « haute » d'un passage, avec volumes et effets, écrite dans `out_dir`. Renvoie son chemin.
+#[allow(clippy::too_many_arguments)]
+pub fn render_hq(app: &AppHandle, job: &Job, src: &Path, t_in: f64, t_out: f64, volumes: &[f64], effects: &serde_json::Value, out_dir: &Path) -> Result<PathBuf, String> {
+    let info = media_info(src)?;
+    let mut vols = volumes.to_vec();
+    vols.resize(info.tracks.len(), 1.0);
+    let s = ExportSettings {
+        preset: "hq".into(),
+        t_in,
+        t_out,
+        volumes: vols,
+        target_mb: 0.0,
+        height: None,
+        fps: None,
+        priority: "sharp".into(),
+        sharpen: false,
+        codec: "h264".into(),
+        cq: 18,
+        effects: if effects.is_null() { Effects::default() } else { serde_json::from_value(effects.clone()).unwrap_or_default() },
+    };
+    export(app, job, src, &info, &s, out_dir).map(PathBuf::from)
+}
+
+/// Transforme un montage (recette) en vraie vidéo, à sa place. Renvoie le chemin de la vidéo.
+pub fn bake_recipe(app: &AppHandle, job: &Job, recipe: &Path, root: &Path) -> Result<String, String> {
+    com();
+    let r = library::read_recipe(recipe).ok_or("Montage illisible")?;
+    let src = library::recipe_source(&r, root);
+    let tmp = temp_dir().join(format!("bake_{}", chrono::Local::now().timestamp_millis()));
+    let made = render_hq(app, job, &src, r.t_in, r.t_out, &r.volumes, &r.effects, &tmp)?;
+    let out = unique(recipe.with_extension("mp4"));
+    std::fs::rename(&made, &out).or_else(|_| std::fs::copy(&made, &out).map(|_| ())).map_err(|e| format!("écriture : {e}"))?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    clip_index_set(&out, library::recipe_duration(&r), &["Son".to_string()]);
+    let _ = std::fs::remove_file(recipe);
+    let _ = std::fs::remove_file(library::thumb_file(recipe, root));
+    Ok(out.to_string_lossy().to_string())
+}
+
+/// Remplace l'original par la version coupée avec ses effets (flou, ralenti, zoom).
+pub fn replace_with_effects(app: &AppHandle, job: &Job, src: &Path, t_in: f64, t_out: f64, volumes: &[f64], effects: &serde_json::Value, root: &Path) -> Result<String, String> {
+    com();
+    let tmp = temp_dir().join(format!("fx_{}", chrono::Local::now().timestamp_millis()));
+    let made = render_hq(app, job, src, t_in, t_out, volumes, effects, &tmp)?;
+    let dur = media_info(&made).map(|i| i.duration).unwrap_or(t_out - t_in);
+    let mut last = String::new();
+    for _ in 0..20 {
+        match put_file(&made, src) {
+            Ok(()) => {
+                last.clear();
+                break;
+            }
+            Err(e) => {
+                last = e.to_string();
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    if !last.is_empty() {
+        return Err(format!("Impossible d'écrire le clip : {last}"));
+    }
+    let _ = std::fs::remove_file(library::thumb_file(src, root));
+    clip_index_set(src, dur, &["Son".to_string()]);
+    Ok(src.to_string_lossy().to_string())
+}
+
+/// Met `from` à la place de `to`. Toujours un nouveau fichier : si `to` a un second nom (copie dans un dossier,
+/// sans place en plus), l'autre nom garde l'ancienne vidéo au lieu d'être modifié lui aussi.
+fn put_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    // autre disque : copie à côté, puis échange
+    let part = to.with_extension("mp4.part");
+    std::fs::copy(from, &part)?;
+    std::fs::rename(&part, to).inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    })?;
+    let _ = std::fs::remove_file(from);
+    Ok(())
+}
+
+/// Un morceau d'assemblage : un clip entier, ou le passage gardé d'un montage (recette).
+struct Piece {
+    src: PathBuf,
+    t_in: f64,
+    t_out: f64,
+    volumes: Vec<f64>,
+    fx: Effects,
 }
 
 pub type SharedJob = Arc<Mutex<Option<Arc<Job>>>>;

@@ -1,10 +1,12 @@
 //! Bibliothèque : clips, dossiers, miniatures, renommer, copier, mettre à la corbeille.
 //! Mêmes fichiers que FlashRec 1 (index clips.json, miniatures « Dossier__nom.jpg »).
+//! Un montage gardé à côté de l'original est une « recette » (fichier .flashrec de quelques Ko :
+//! début, fin, volumes, effets) qui lit l'original : aucune vidéo en double sur le disque.
 
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use windows::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW};
 use windows::core::PCWSTR;
@@ -13,6 +15,95 @@ use crate::config::local_dir;
 use crate::recorder::thumbs_dir;
 
 pub const RESERVED: &[&str] = &["exports", "captures"];
+pub const RECIPE_EXT: &str = "flashrec";
+
+/// Montage sans copie : ce qu'il faut garder de l'original.
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+pub struct Recipe {
+    #[serde(default)]
+    pub v: u32,
+    /// l'original, par rapport au dossier des clips (« nom.mp4 » ou « Dossier/nom.mp4 »)
+    #[serde(default)]
+    pub source: String,
+    pub t_in: f64,
+    pub t_out: f64,
+    #[serde(default)]
+    pub volumes: Vec<f64>,
+    /// mêmes effets que l'export (flou, ralenti, zoom)
+    #[serde(default)]
+    pub effects: Value,
+}
+
+pub fn is_recipe(p: &Path) -> bool {
+    p.extension().map(|x| x.eq_ignore_ascii_case(RECIPE_EXT)).unwrap_or(false)
+}
+
+fn is_clip(p: &Path) -> bool {
+    p.extension().map(|x| x.eq_ignore_ascii_case("mp4") || x.eq_ignore_ascii_case(RECIPE_EXT)).unwrap_or(false)
+}
+
+pub fn read_recipe(p: &Path) -> Option<Recipe> {
+    serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+}
+
+pub fn recipe_source(r: &Recipe, root: &Path) -> PathBuf {
+    root.join(r.source.replace('/', "\\"))
+}
+
+/// Durée du montage (le ralenti allonge son passage).
+pub fn recipe_duration(r: &Recipe) -> f64 {
+    let mut d = (r.t_out - r.t_in).max(0.0);
+    if let Some(p) = r.effects.get("passage").filter(|p| !p.is_null()) {
+        let f = |k: &str| p.get(k).and_then(|v| v.as_f64());
+        if let (Some(a), Some(b), Some(k)) = (f("a"), f("b"), f("speed")) {
+            let over = (b.min(r.t_out) - a.max(r.t_in)).max(0.0);
+            if k > 0.01 {
+                d += over * (1.0 / k - 1.0);
+            }
+        }
+    }
+    d
+}
+
+/// Toutes les recettes (Mes clips et les dossiers).
+pub fn all_recipes(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![root.to_path_buf()];
+    if let Ok(rd) = std::fs::read_dir(root) {
+        dirs.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+    }
+    dirs.iter()
+        .flat_map(|d| std::fs::read_dir(d).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| is_recipe(p)).collect::<Vec<_>>()).unwrap_or_default())
+        .collect()
+}
+
+/// Les montages qui lisent ce clip.
+pub fn dependents(p: &Path, root: &Path) -> Vec<PathBuf> {
+    let key = rel_key(p, root);
+    all_recipes(root).into_iter().filter(|r| read_recipe(r).is_some_and(|x| x.source == key)).collect()
+}
+
+/// Enregistre un montage : nouveau fichier à côté de l'original, ou mise à jour de `existing`.
+pub fn save_recipe(root: &Path, src: &Path, mut r: Recipe, existing: Option<&Path>) -> Result<String, String> {
+    r.v = 1;
+    r.source = rel_key(src, root);
+    let out = match existing {
+        Some(e) => e.to_path_buf(),
+        None => {
+            let stem = src.file_stem().unwrap_or_default().to_string_lossy().to_string();
+            let mut t = src.with_file_name(format!("{stem} (montage).{RECIPE_EXT}"));
+            let mut n = 2;
+            while t.exists() || t.with_extension("mp4").exists() {
+                t = src.with_file_name(format!("{stem} (montage {n}).{RECIPE_EXT}"));
+                n += 1;
+            }
+            t
+        }
+    };
+    let json = serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?;
+    std::fs::write(&out, json).map_err(|e| format!("Impossible d'enregistrer le montage : {e}"))?;
+    let _ = std::fs::remove_file(thumb_file(&out, root)); // début changé : nouvelle miniature
+    Ok(out.to_string_lossy().into())
+}
 
 #[derive(Serialize, Clone)]
 pub struct ClipInfo {
@@ -25,6 +116,9 @@ pub struct ClipInfo {
     pub tracks: Vec<String>,
     pub thumb: String, // chemin de la miniature (vide si pas encore faite)
     pub fav: bool,
+    /// montage sans copie : sa recette, et le chemin de l'original lu
+    pub recipe: Option<Recipe>,
+    pub src: String,
 }
 
 #[derive(Serialize)]
@@ -58,7 +152,12 @@ pub fn rel_key(p: &Path, root: &Path) -> String {
 
 pub fn thumb_file(p: &Path, root: &Path) -> PathBuf {
     let key = rel_key(p, root);
-    let stem = key.strip_suffix(".mp4").unwrap_or(&key).replace('/', "__");
+    let suffix = format!(".{RECIPE_EXT}");
+    let stem = match key.strip_suffix(&suffix) {
+        Some(s) => format!("{s}.montage"),
+        None => key.strip_suffix(".mp4").unwrap_or(&key).to_string(),
+    }
+    .replace('/', "__");
     thumbs_dir().join(format!("{stem}.jpg"))
 }
 
@@ -70,16 +169,46 @@ fn info_for(p: &Path, root: &Path, idx: &Map<String, Value>) -> Option<ClipInfo>
         e.and_then(|v| v.get(k)).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
     };
     let th = thumb_file(p, root);
+    let fav = e.and_then(|v| v.get("fav")).and_then(|v| v.as_bool()).unwrap_or(false);
+    let mtime = md.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs_f64();
+    let thumb = if th.exists() { th.to_string_lossy().into() } else { String::new() };
+    if is_recipe(p) {
+        // montage : les pistes et applis sont celles de l'original (qui doit encore exister)
+        let r = read_recipe(p)?;
+        let src = recipe_source(&r, root);
+        if !src.exists() {
+            return None;
+        }
+        let se = idx.get(&src.file_name()?.to_string_lossy().to_string());
+        let sarr = |k: &str| -> Vec<String> {
+            se.and_then(|v| v.get(k)).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+        };
+        return Some(ClipInfo {
+            path: p.to_string_lossy().into(),
+            name: p.file_stem()?.to_string_lossy().into(),
+            size: md.len(),
+            mtime,
+            duration: recipe_duration(&r),
+            apps: sarr("apps"),
+            tracks: sarr("tracks"),
+            thumb,
+            fav,
+            src: src.to_string_lossy().into(),
+            recipe: Some(r),
+        });
+    }
     Some(ClipInfo {
         path: p.to_string_lossy().into(),
         name: p.file_stem()?.to_string_lossy().into(),
         size: md.len(),
-        mtime: md.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs_f64(),
+        mtime,
         duration: e.and_then(|v| v.get("duration")).and_then(|v| v.as_f64()).unwrap_or(0.0),
         apps: arr("apps"),
         tracks: arr("tracks"),
-        thumb: if th.exists() { th.to_string_lossy().into() } else { String::new() },
-        fav: e.and_then(|v| v.get("fav")).and_then(|v| v.as_bool()).unwrap_or(false),
+        thumb,
+        fav,
+        recipe: None,
+        src: String::new(),
     })
 }
 
@@ -93,7 +222,7 @@ pub fn list_clips(root: &Path, folder: Option<&str>) -> Vec<ClipInfo> {
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.path())
-                .filter(|p| p.extension().map(|x| x.eq_ignore_ascii_case("mp4")).unwrap_or(false))
+                .filter(|p| is_clip(p))
                 .filter_map(|p| info_for(&p, root, &idx))
                 .collect()
         })
@@ -111,7 +240,7 @@ pub fn list_folders(root: &Path) -> Vec<FolderInfo> {
                 .map(|e| FolderInfo {
                     name: e.file_name().to_string_lossy().into(),
                     count: std::fs::read_dir(e.path())
-                        .map(|r| r.flatten().filter(|x| x.path().extension().map(|e| e == "mp4").unwrap_or(false)).count())
+                        .map(|r| r.flatten().filter(|x| is_clip(&x.path())).count())
                         .unwrap_or(0),
                 })
                 .collect()
@@ -124,6 +253,14 @@ pub fn list_folders(root: &Path) -> Vec<FolderInfo> {
 /// Miniature + durée d'un clip (calculées si besoin). Renvoie le chemin de la miniature.
 pub fn ensure_thumb(p: &Path, root: &Path) -> (String, f64) {
     let th = thumb_file(p, root);
+    if is_recipe(p) {
+        let Some(r) = read_recipe(p) else { return (String::new(), 0.0) };
+        let dur = recipe_duration(&r);
+        if !th.exists() {
+            crate::editor::thumbnail(&recipe_source(&r, root), &th, r.t_in + ((r.t_out - r.t_in) / 2.0).min(1.0));
+        }
+        return (if th.exists() { th.to_string_lossy().into() } else { String::new() }, dur);
+    }
     let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
     let mut idx = index();
     let mut dur = idx.get(&name).and_then(|v| v.get("duration")).and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -164,9 +301,14 @@ pub fn auto_clean(root: &Path, days: u64) -> usize {
     }
     let limit = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
     let idx = index();
+    // un clip lu par un montage est gardé (sinon le montage disparaîtrait)
+    let used: Vec<String> = all_recipes(root).iter().filter_map(|r| read_recipe(r)).map(|r| r.source).collect();
     let mut n = 0;
     for c in list_clips(root, None) {
         let p = Path::new(&c.path);
+        if c.recipe.is_some() || used.contains(&rel_key(p, root)) {
+            continue;
+        }
         let old = p.metadata().and_then(|m| m.modified()).map(|t| t < limit).unwrap_or(false);
         let fav = idx.get(&p.file_name().unwrap_or_default().to_string_lossy().to_string()).and_then(|v| v.get("fav")).and_then(|v| v.as_bool()).unwrap_or(false);
         if old && !fav && recycle(p) {
@@ -196,12 +338,22 @@ pub fn rename_clip(p: &Path, root: &Path, new_name: &str) -> Result<String, Stri
     if n.is_empty() {
         return Err("Nom vide".into());
     }
-    let dst = p.with_file_name(format!("{n}.mp4"));
-    if dst.exists() {
+    let ext = p.extension().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "mp4".into());
+    let dst = p.with_file_name(format!("{n}.{ext}"));
+    if dst.exists() || dst.with_extension(if is_recipe(p) { "mp4" } else { RECIPE_EXT }).exists() {
         return Err("Un clip porte déjà ce nom.".into());
     }
     let old_th = thumb_file(p, root);
+    let users = if is_recipe(p) { Vec::new() } else { dependents(p, root) };
     std::fs::rename(p, &dst).map_err(|e| e.to_string())?;
+    // les montages suivent l'original renommé
+    let key = rel_key(&dst, root);
+    for u in users {
+        if let Some(mut r) = read_recipe(&u) {
+            r.source = key.clone();
+            let _ = std::fs::write(&u, serde_json::to_string_pretty(&r).unwrap_or_default());
+        }
+    }
     let _ = std::fs::rename(old_th, thumb_file(&dst, root));
     let mut idx = index();
     if let Some(v) = idx.remove(&p.file_name().unwrap().to_string_lossy().to_string()) {
@@ -216,13 +368,17 @@ pub fn copy_into(p: &Path, root: &Path, folder: &str) -> Result<String, String> 
     let dir = root.join(folder);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let stem = p.file_stem().unwrap().to_string_lossy().to_string();
-    let mut dst = dir.join(format!("{stem}.mp4"));
+    let ext = if is_recipe(p) { RECIPE_EXT } else { "mp4" };
+    let mut dst = dir.join(format!("{stem}.{ext}"));
     let mut n = 2;
     while dst.exists() {
-        dst = dir.join(format!("{stem} ({n}).mp4"));
+        dst = dir.join(format!("{stem} ({n}).{ext}"));
         n += 1;
     }
-    std::fs::copy(p, &dst).map_err(|e| e.to_string())?;
+    // vidéo : second nom pour le même fichier sur le disque (aucune place en plus), sinon vraie copie
+    if is_recipe(p) || std::fs::hard_link(p, &dst).is_err() {
+        std::fs::copy(p, &dst).map_err(|e| e.to_string())?;
+    }
     let _ = std::fs::copy(thumb_file(p, root), thumb_file(&dst, root));
     let mut idx = index();
     if let Some(v) = idx.get(&p.file_name().unwrap().to_string_lossy().to_string()).cloned() {

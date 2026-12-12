@@ -1200,3 +1200,13 @@ body.picking #pickbar { display: flex; }
 .pc-w { grid-column: 2; }
 .pc-foot { display: flex; align-items: center; gap: 14px; margin-top: 12px; flex-wrap: wrap; }
 .pc-done { display: inline-flex; align-items: center; gap: 6px; color: #2ecc71; font-weight: 600; }
+
+/* ---- montage sans copie ---- */
+.recipe-badge { position: absolute; left: 8px; top: 8px; display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px;
+  border-radius: 999px; font-size: 11px; font-weight: 600; color: #fff; background: color-mix(in srgb, var(--accent) 80%, #000);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .35); pointer-events: auto; }
+.recipe-badge.inline { position: static; vertical-align: middle; box-shadow: none; }
+.ed-recipe { display: inline-flex; align-items: center; gap: 4px; color: var(--accent); font-weight: 600; }
+.wt-stage { position: absolute; inset: 0; }
+.wt-ov { position: absolute; inset: 0; pointer-events: none; }
+.wt-blur { position: absolute; backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); background: rgba(0, 0, 0, .12); border-radius: 4px; }

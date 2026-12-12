@@ -267,6 +267,53 @@ fn rename_clip(core: State<Core>, path: String, name: String) -> Result<String, 
     library::rename_clip(std::path::Path::new(&path), &core.cfg.clips_dir(), &name)
 }
 
+#[derive(serde::Serialize)]
+struct RecipeData {
+    recipe: library::Recipe,
+    src: String,
+}
+
+/// Montage sans copie : sa recette et le chemin de l'original.
+#[tauri::command]
+fn read_recipe(core: State<Core>, path: String) -> Result<RecipeData, String> {
+    let r = library::read_recipe(std::path::Path::new(&path)).ok_or("Montage illisible")?;
+    let src = library::recipe_source(&r, &core.cfg.clips_dir());
+    if !src.exists() {
+        return Err("L'original de ce montage n'existe plus.".into());
+    }
+    Ok(RecipeData { src: src.to_string_lossy().into(), recipe: r })
+}
+
+/// Enregistre un montage (nouveau, ou mise à jour de `existing`) qui lit `source`.
+#[tauri::command]
+fn save_recipe(core: State<Core>, source: String, recipe: library::Recipe, existing: Option<String>) -> Result<String, String> {
+    library::save_recipe(&core.cfg.clips_dir(), std::path::Path::new(&source), recipe, existing.as_deref().map(std::path::Path::new))
+}
+
+/// Les montages qui lisent ce clip.
+#[tauri::command]
+fn clip_dependents(core: State<Core>, path: String) -> Vec<String> {
+    library::dependents(std::path::Path::new(&path), &core.cfg.clips_dir()).iter().map(|p| p.to_string_lossy().to_string()).collect()
+}
+
+/// Transforme un montage en vraie vidéo.
+#[tauri::command(async)]
+fn bake_recipe(app: AppHandle, core: State<Core>, path: String) -> Result<String, String> {
+    let job = start_job(&core)?;
+    let r = editor::bake_recipe(&app, &job, std::path::Path::new(&path), &core.cfg.clips_dir());
+    *core.job.lock().unwrap() = None;
+    r
+}
+
+/// Remplace l'original par la version coupée, effets compris.
+#[tauri::command(async)]
+fn replace_with_effects(app: AppHandle, core: State<Core>, path: String, t_in: f64, t_out: f64, volumes: Vec<f64>, effects: serde_json::Value) -> Result<String, String> {
+    let job = start_job(&core)?;
+    let r = editor::replace_with_effects(&app, &job, std::path::Path::new(&path), t_in, t_out, &volumes, &effects, &core.cfg.clips_dir());
+    *core.job.lock().unwrap() = None;
+    r
+}
+
 #[tauri::command(async)]
 fn delete_clip(path: String) -> bool {
     library::recycle(std::path::Path::new(&path))
@@ -879,7 +926,7 @@ pub fn run() {
             get_config, set_config, rec_status, toggle_pause, save_clip, take_screenshot, hotkeys_suspend,
             hotkeys_resume, buffered_seconds, clips_dir, open_captures, list_clips, list_folders, clip_thumb,
             create_folder, rename_folder, delete_folder, copy_to_folder, rename_clip, delete_clip, copy_clip,
-            capture_sources, set_autostart, rec_sources, editor_open, editor_frames, export_plan, av1_supported, pc_analysis, export_clip, save_edit,
+            capture_sources, set_autostart, rec_sources, editor_open, editor_frames, export_plan, av1_supported, pc_analysis, read_recipe, save_recipe, clip_dependents, bake_recipe, replace_with_effects, export_clip, save_edit,
             cancel_job, selftest_mode, selftest_log, discord_account, discord_login, discord_logout, presence_info, app_version, import_background, list_backgrounds, delete_background, selftest_mode_arg, captures_dir, list_captures, copy_capture, delete_capture, watch_audio,
             make_montage, set_favorite, send_webhook, open_discord_channel
         ])

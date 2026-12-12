@@ -3,7 +3,8 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { icon } from "./icons";
-import { fmtDur, relTime, type Clip } from "./library";
+import { fmtDur, relTime, shareDiscord, type Clip } from "./library";
+import { trashClip } from "./editor";
 
 interface Ctx {
   toast: (t: string, ms?: number) => void;
@@ -34,6 +35,14 @@ const fmtT = (s: number) => {
 };
 const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector(s) as T;
 const SPEEDS = [0.25, 0.5, 1, 1.5, 2];
+let speed = 1;
+// montage sans copie : passage lu dans l'original, volumes et effets
+let range: { a: number; b: number } | null = null;
+let vols: number[] = [];
+let fxs: any = null;
+let fxRaf = 0;
+const t0 = () => range?.a ?? 0;
+const tlen = () => (range ? range.b - range.a : video.duration || cur?.duration || 1);
 
 export function watchPageHtml() {
   return `
@@ -41,7 +50,7 @@ export function watchPageHtml() {
     <div class="wt">
       <div class="wt-main">
         <div class="wt-player" id="wt-player">
-          <video id="wt-video" preload="auto" playsinline></video>
+          <div class="wt-stage" id="wt-stage"><video id="wt-video" preload="auto" playsinline></video><div class="wt-ov" id="wt-ov"></div></div>
           <div class="wt-big" id="wt-big">${icon("play", 34)}</div>
           <div class="wt-ctrl">
             <div class="wt-seek" id="wt-seek"><div class="wt-buf" id="wt-buf"></div><div class="wt-fill" id="wt-fill"></div><div class="wt-knob" id="wt-knob"></div><div class="wt-hover" id="wt-hover"></div></div>
@@ -127,14 +136,20 @@ function load(c: Clip, delay = 0) {
   buffers = [];
   const id = ++loadId;
   video.poster = c.thumb ? convertFileSrc(c.thumb) : "";
-  video.src = convertFileSrc(c.path);
+  range = c.recipe ? { a: c.recipe.t_in, b: c.recipe.t_out } : null;
+  vols = c.recipe?.volumes ?? [];
+  fxs = c.recipe?.effects ?? null;
+  $("#wt-ov").innerHTML = (fxs?.blur ?? []).map(() => `<div class="wt-blur"></div>`).join("");
+  $("#wt-stage").style.transform = "";
+  video.src = convertFileSrc(c.recipe && c.src ? c.src : c.path) + (range ? `#t=${range.a}` : "");
   applyVolume();   // garde le volume choisi d'un clip à l'autre
+  speed = 1;
   video.playbackRate = 1;
   $("#wt-speed").textContent = "1×";
   // lecture et son lancés après l'effet d'ouverture, pour qu'il reste fluide
   setTimeout(() => { if (id === loadId) video.play().catch(() => {}); }, delay);
   $("#wt-title").textContent = c.name;
-  $("#wt-meta").innerHTML = `${esc(relTime(c.mtime))} · ${fmtDur(c.duration)} · ${(c.size / 1e6).toFixed(0)} Mo`;
+  $("#wt-meta").innerHTML = `${esc(relTime(c.mtime))} · ${fmtDur(c.duration)} · ${c.recipe ? `<span class="recipe-badge inline">${icon("layers", 12)}<span>Montage sans copie</span></span>` : `${(c.size / 1e6).toFixed(0)} Mo`}`;
   $("#wt-tracks").innerHTML = (c.tracks.length ? c.tracks : c.apps)
     .map((t) => `<span class="wt-chip"><i style="background:${trackColor(t)}"></i>${esc(t)}</span>`).join("");
   $("#wt-audio").textContent = c.tracks.length > 1 ? "Son : chargement des pistes…" : "";
@@ -142,7 +157,7 @@ function load(c: Clip, delay = 0) {
   // toutes les pistes son en arrière-plan ; en attendant on entend la première (le jeu)
   if (c.tracks.length > 1) setTimeout(() => {
     if (id !== loadId) return;
-    invoke<string[]>("watch_audio", { path: c.path }).then(async (wavs) => {
+    invoke<string[]>("watch_audio", { path: c.recipe && c.src ? c.src : c.path }).then(async (wavs) => {
       if (id !== loadId) return;
       actx ??= new AudioContext();
       if (!master) { master = actx.createGain(); master.connect(actx.destination); }
@@ -188,15 +203,18 @@ function startMix() {
   stopMix();
   if (actx.state === "suspended") actx.resume();
   const t = video.currentTime;
-  for (const b of buffers) {
-    if (t >= b.duration) continue;
-    const s = actx.createBufferSource();
+  buffers.forEach((b, i) => {
+    if (t >= b.duration) return;
+    const s = actx!.createBufferSource();
     s.buffer = b;
     s.playbackRate.value = video.playbackRate;
-    s.connect(master);
+    const g = actx!.createGain();
+    g.gain.value = vols[i] ?? 1;   // volumes du montage
+    s.connect(g);
+    g.connect(master!);
     s.start(0, t);
     sources.push(s);
-  }
+  });
 }
 function stopMix() {
   for (const s of sources) { try { s.stop(); } catch { /* déjà arrêtée */ } s.disconnect(); }
@@ -206,7 +224,7 @@ function applyVolume() {
   const v = Number($<HTMLInputElement>("#wt-volr").value);
   const muted = $("#wt-mute").classList.contains("off");
   if (mixReady && master) { master.gain.value = muted ? 0 : v; video.muted = true; }
-  else { video.volume = v; video.muted = muted; }
+  else { video.volume = Math.min(1, v * (vols[0] ?? 1)); video.muted = muted; }
   $("#wt-mute").innerHTML = icon(muted || v === 0 ? "mute" : "volume", 19);
 }
 
@@ -227,6 +245,48 @@ function wake() {
 
 export function viewerOpen() { return !!cur && document.querySelector("#page-watch.on") !== null; }
 
+/** Montage : ralenti, zoom et zones floues pendant la lecture (comme l'aperçu de l'éditeur). */
+function applyFx() {
+  const t = video.currentTime;
+  let rate = speed;
+  const sl = fxs?.passage;
+  if (sl && t >= sl.a && t <= sl.b) rate *= sl.speed ?? 1;
+  if (Math.abs(video.playbackRate - rate) > 1e-3) video.playbackRate = rate;
+  // image réellement affichée dans le lecteur (bandes noires exclues)
+  const W = video.clientWidth, H = video.clientHeight, vw = video.videoWidth || 16, vh = video.videoHeight || 9;
+  const k = Math.min(W / vw, H / vh), cw = vw * k, ch = vh * k, cx0 = (W - cw) / 2, cy0 = (H - ch) / 2;
+  const zf = fxs?.zoom;
+  let z = 1;
+  if (zf && t >= zf.a && t <= zf.b) {
+    const r = Math.max(0, Math.min(1, Math.min(t - zf.a, zf.b - t) / 0.35)), e = r * r * (3 - 2 * r);
+    z = 1 + ((zf.zoom ?? 1) - 1) * e;
+  }
+  const st = $("#wt-stage");
+  if (z > 1.005) {
+    const w = 1 / z, x = Math.max(0, Math.min(1 - w, (zf.cx ?? 0.5) - w / 2)), y = Math.max(0, Math.min(1 - w, (zf.cy ?? 0.5) - w / 2)), kk = 1 - 1 / z;
+    st.style.transformOrigin = `${(cx0 + x * cw) / kk}px ${(cy0 + y * ch) / kk}px`;
+    st.style.transform = `scale(${z})`;
+  } else st.style.transform = "";
+  const boxes = $("#wt-ov").children;
+  (fxs?.blur ?? []).forEach((b: number[], i: number) => {
+    const d = boxes[i] as HTMLElement | undefined;
+    if (!d) return;
+    const on = t >= (b[4] ?? 0) && t < (b[5] ?? Infinity);
+    d.style.display = on ? "" : "none";
+    Object.assign(d.style, { left: `${cx0 + b[0] * cw}px`, top: `${cy0 + b[1] * ch}px`, width: `${b[2] * cw}px`, height: `${b[3] * ch}px` });
+  });
+}
+function fxLoop() {
+  cancelAnimationFrame(fxRaf);
+  if (!range) return;
+  const step = () => {
+    applyFx();
+    if (range && video.currentTime >= range.b - 0.01 && !video.paused) { video.pause(); video.currentTime = range.b; }
+    if (!video.paused) fxRaf = requestAnimationFrame(step);
+  };
+  step();
+}
+
 /** Quitte le lecteur (changement d'onglet ou fermeture). */
 export function stopViewer() {
   if (full) toggleFull();
@@ -240,20 +300,25 @@ export function initViewer(c: Ctx) {
   video = $<HTMLVideoElement>("#wt-video");
   const seek = $("#wt-seek");
   const sync = () => {
-    const d = video.duration || cur?.duration || 1;
-    const p = (video.currentTime / d) * 100;
+    const d = tlen();
+    const cur0 = Math.max(0, Math.min(d, video.currentTime - t0()));
+    const p = (cur0 / d) * 100;
     $("#wt-fill").style.width = `${p}%`;
     $("#wt-knob").style.left = `${p}%`;
-    $("#wt-time").textContent = `${fmtT(video.currentTime)} / ${fmtT(d)}`;
-    if (video.buffered.length) $("#wt-buf").style.width = `${(video.buffered.end(video.buffered.length - 1) / d) * 100}%`;
+    $("#wt-time").textContent = `${fmtT(cur0)} / ${fmtT(d)}`;
+    if (video.buffered.length) $("#wt-buf").style.width = `${Math.min(100, Math.max(0, (video.buffered.end(video.buffered.length - 1) - t0()) / d) * 100)}%`;
+    if (range && video.paused) applyFx();
   };
   video.ontimeupdate = sync;
-  video.onloadedmetadata = sync;
+  video.onloadedmetadata = () => { if (range) video.currentTime = range.a; sync(); };
   const playIcon = () => {
     $("#wt-play").innerHTML = icon(video.paused ? "play" : "pause", 20);
     $("#wt-player").classList.toggle("paused", video.paused);
   };
-  video.onplay = () => { playIcon(); startMix(); wake(); };
+  video.onplay = () => {
+    if (range && video.currentTime >= range.b - 0.05) video.currentTime = range.a;   // fin du montage : on recommence
+    playIcon(); startMix(); wake(); fxLoop();
+  };
   video.onpause = () => { playIcon(); stopMix(); wake(); };
   video.onseeked = () => { if (!video.paused) startMix(); };
   video.onratechange = () => { if (!video.paused) startMix(); };
@@ -263,21 +328,24 @@ export function initViewer(c: Ctx) {
   $("#wt-big").onclick = toggle;
   video.ondblclick = toggleFull;
   $("#wt-play").onclick = toggle;
-  $("#wt-back").onclick = () => (video.currentTime = Math.max(0, video.currentTime - 5));
-  $("#wt-fwd").onclick = () => (video.currentTime = Math.min(video.duration, video.currentTime + 5));
+  const seekTo = (t: number) => { video.currentTime = Math.max(t0(), Math.min(t0() + tlen(), t)); };
+  $("#wt-back").onclick = () => seekTo(video.currentTime - 5);
+  $("#wt-fwd").onclick = () => seekTo(video.currentTime + 5);
   $("#wt-fs").onclick = toggleFull;
   $("#wt-player").onmousemove = wake;
   $("#wt-volr").oninput = applyVolume;
   $("#wt-mute").onclick = () => { $("#wt-mute").classList.toggle("off"); applyVolume(); };
   $("#wt-speed").onclick = () => {
-    const i = (SPEEDS.indexOf(video.playbackRate) + 1) % SPEEDS.length;
-    video.playbackRate = SPEEDS[i];
+    const i = (SPEEDS.indexOf(speed) + 1) % SPEEDS.length;
+    speed = SPEEDS[i];
+    video.playbackRate = speed;
+    if (range) applyFx();
     $("#wt-speed").textContent = `${SPEEDS[i]}×`;
   };
   // barre de progression : clic, glisser, aperçu du temps au survol
   const at = (e: MouseEvent) => {
     const r = seek.getBoundingClientRect();
-    return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * (video.duration || 0);
+    return t0() + Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * tlen();
   };
   seek.onmousedown = (e) => {
     const mv = (ev: MouseEvent) => { video.currentTime = at(ev); sync(); };
@@ -291,12 +359,16 @@ export function initViewer(c: Ctx) {
     const h = $("#wt-hover");
     const r = seek.getBoundingClientRect();
     h.style.left = `${e.clientX - r.left}px`;
-    h.textContent = fmtT(at(e));
+    h.textContent = fmtT(at(e) - t0());
   };
   // actions
   $("#wt-edit").onclick = () => { if (cur) { stopViewer(); ctx.openEditor(cur.path); } };
-  $("#wt-copy").onclick = async () => { if (cur && (await invoke<boolean>("copy_clip", { path: cur.path }))) ctx.toast("Copié : fais Ctrl+V dans Discord"); };
-  $("#wt-dir").onclick = () => cur && revealItemInDir(cur.path);
+  $("#wt-copy").onclick = async () => {
+    if (!cur) return;
+    if (cur.recipe) { const c = cur; stopViewer(); shareDiscord(c); return; }   // montage : l'éditeur prépare la vidéo
+    if (await invoke<boolean>("copy_clip", { path: cur.path })) ctx.toast("Copié : fais Ctrl+V dans Discord");
+  };
+  $("#wt-dir").onclick = () => cur && revealItemInDir(cur.recipe && cur.src ? cur.src : cur.path);
   $("#wt-del").onclick = async () => {
     if (!cur) return;
     const gone = cur;
@@ -304,7 +376,7 @@ export function initViewer(c: Ctx) {
     stopViewer();
     video.removeAttribute("src");
     video.load();
-    if (await invoke<boolean>("delete_clip", { path: gone.path })) {
+    if (await trashClip(gone.path)) {
       ctx.toast("Mis à la corbeille");
       list = list.filter((c) => c.path !== gone.path);
       ctx.onChanged();
@@ -316,10 +388,10 @@ export function initViewer(c: Ctx) {
     if (!viewerOpen() || (e.target as HTMLElement)?.tagName === "INPUT") return;
     const k = e.key;
     if (k === " " || k.toLowerCase() === "k") { e.preventDefault(); toggle(); }
-    else if (k === "ArrowLeft") { e.preventDefault(); video.currentTime = Math.max(0, video.currentTime - (e.shiftKey ? 1 : 5)); }
-    else if (k === "ArrowRight") { e.preventDefault(); video.currentTime = Math.min(video.duration, video.currentTime + (e.shiftKey ? 1 : 5)); }
-    else if (k === ",") { video.pause(); video.currentTime = Math.max(0, video.currentTime - 1 / 60); }
-    else if (k === ".") { video.pause(); video.currentTime = Math.min(video.duration, video.currentTime + 1 / 60); }
+    else if (k === "ArrowLeft") { e.preventDefault(); seekTo(video.currentTime - (e.shiftKey ? 1 : 5)); }
+    else if (k === "ArrowRight") { e.preventDefault(); seekTo(video.currentTime + (e.shiftKey ? 1 : 5)); }
+    else if (k === ",") { video.pause(); seekTo(video.currentTime - 1 / 60); }
+    else if (k === ".") { video.pause(); seekTo(video.currentTime + 1 / 60); }
     else if (k.toLowerCase() === "f") toggleFull();
     else if (k.toLowerCase() === "m") $("#wt-mute").click();
     else if (k === "Escape" && full) { e.preventDefault(); e.stopPropagation(); toggleFull(); }

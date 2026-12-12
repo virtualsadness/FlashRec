@@ -46,6 +46,27 @@ let ctx: EditorCtx;
 let ed: Editor | null = null;
 
 export const editorOpen = () => !!ed;
+export const isRecipe = (p: string) => /\.flashrec$/i.test(p);
+type Recipe = { v?: number; source?: string; t_in: number; t_out: number; volumes: number[]; effects: any };
+
+/** Met un clip à la corbeille. S'il sert à des montages : les garder en vraies vidéos, ou tout supprimer. */
+export async function trashClip(path: string): Promise<boolean> {
+  const deps = isRecipe(path) ? [] : await invoke<string[]>("clip_dependents", { path }).catch(() => [] as string[]);
+  if (deps.length) {
+    const c = await dialog("Ce clip sert à des montages",
+      `<span>Montages qui utilisent ce clip :</span> <b>${deps.length}</b><br><br><span>Sans l'original, ils ne peuvent plus être lus. Tu peux les transformer en vraies vidéos avant (ils prendront alors de la place), ou tout mettre à la corbeille.</span>`,
+      [["bake", "Garder les montages en vidéos", true], ["all", "Tout mettre à la corbeille"], ["cancel", "Annuler"]]);
+    if (c !== "bake" && c !== "all") return false;
+    if (c === "bake") {
+      ctx.toast("Création des vidéos des montages…", 10000);
+      for (const d of deps) {
+        try { await invoke("bake_recipe", { path: d }); }
+        catch (e) { dialog("Impossible", esc(String(e)), [["ok", "OK", true]]); return false; }
+      }
+    } else for (const d of deps) await invoke("delete_clip", { path: d });
+  }
+  return invoke<boolean>("delete_clip", { path });
+}
 export const _ed = () => ed as any;
 export async function openEditor(path: string) {
   if (ed && !(await ed.confirmLeave())) return;
@@ -157,7 +178,13 @@ class Editor {
   t0 = 0;
   tlDrag: null | { kind: string; i: number; edge: "a" | "b" | "move"; off: number; len: number } = null;
 
+  /** montage sans copie : son fichier recette (this.path = l'original lu) */
+  recipePath: string | null = null;
+  recipe: Recipe | null = null;
+  savedSnap = "";
+
   constructor(path: string) {
+    if (isRecipe(path)) this.recipePath = path;
     this.path = path;
     this.root = document.querySelector("#page-editor")!;
     this.root.innerHTML = `<div class="ed-loading">${icon("film", 28)}<span>Ouverture du clip…</span></div>`;
@@ -169,6 +196,11 @@ class Editor {
 
   async load() {
     try {
+      if (this.recipePath) {
+        const r = await invoke<{ recipe: Recipe; src: string }>("read_recipe", { path: this.recipePath });
+        this.path = r.src;
+        this.recipe = r.recipe;
+      }
       const d = await invoke<{ info: Info; audio: string[] }>("editor_open", { path: this.path });
       if (this.closed) return;
       this.info = d.info;
@@ -177,8 +209,10 @@ class Editor {
       this.tin = 0;
       this.fx = noFx();
       this.tracks = this.names.map((n) => ({ vol: 100, muted: false && n === "" }));
+      if (this.recipe) this.applyRecipe(this.recipe);
       this.build();
       this.last = this.snapshot();
+      this.savedSnap = JSON.stringify(this.last);
       this.loadAudio(d.audio);
       invoke<string[]>("editor_frames", { path: this.path, duration: this.dur }).then((fs) => {
         if (this.closed) return;
@@ -276,7 +310,7 @@ class Editor {
             </div>
           </div>
           <div class="card ed-fx">
-            <h2>Effets</h2><div class="small">Pour les exports (Discord, haute qualité…). Le clip d'origine ne change pas.</div>
+            <h2>Effets</h2><div class="small">Gardés dans les exports et les montages. Le clip d'origine ne change pas.</div>
             <div class="fx-add">
               <button class="fx-tile" data-add="blur">${icon("blur", 20)}<span>Flou</span></button>
               <button class="fx-tile" data-add="slow">${icon("slow", 20)}<span>Ralenti</span></button>
@@ -297,7 +331,7 @@ class Editor {
     $("#ed-back").onclick = () => closeEditor().then((ok) => ok && ctx.onClose());
     $("#ed-ren").onclick = () => this.startRename();
     $("#ed-title").ondblclick = () => this.startRename();
-    $("#ed-dir").onclick = () => revealItemInDir(this.path);
+    $("#ed-dir").onclick = () => revealItemInDir(this.recipePath ?? this.path);
     $("#ed-del").onclick = () => this.remove();
     $("#ed-save").onclick = () => this.saveClicked();
     $("#ed-play").onclick = () => this.togglePlay();
@@ -567,10 +601,38 @@ class Editor {
     this.video.load();
   }
 
+  /** Recette → état de l'éditeur (début, fin, volumes, effets). */
+  applyRecipe(r: Recipe) {
+    this.tin = Math.max(0, Math.min(r.t_in, this.dur));
+    this.tout = Math.max(this.tin, Math.min(r.t_out, this.dur));
+    this.tracks = this.names.map((_, i) => {
+      const v = r.volumes?.[i] ?? 1;
+      return v <= 0.001 ? { vol: 100, muted: true } : { vol: Math.round(v * 100), muted: false };
+    });
+    const e = r.effects ?? {};
+    this.fx = {
+      blur: (e.blur ?? []).map((b: number[]) => [...b] as Box),
+      slow: e.passage ? { a: e.passage.a, b: e.passage.b, k: e.passage.speed ?? 0.5 } : null,
+      zoom: e.zoom ? { a: e.zoom.a, b: e.zoom.b, z: e.zoom.zoom ?? 2, cx: e.zoom.cx ?? 0.5, cy: e.zoom.cy ?? 0.5 } : null,
+    } as Fx;
+  }
+
+  recipeData(): Recipe {
+    return { t_in: this.tin, t_out: this.tout, volumes: this.names.map((_, i) => this.vol(i)), effects: this.settings("hq").effects };
+  }
+
+  hasFx() { return this.fx.blur.length > 0 || !!this.fx.slow || !!this.fx.zoom; }
+
   header() {
     const i = this.info;
     const $ = (s: string) => this.root.querySelector(s) as HTMLElement;
-    $("#ed-title").textContent = this.path.split("\\").pop()!.replace(/\.mp4$/i, "");
+    $("#ed-title").textContent = (this.recipePath ?? this.path).split("\\").pop()!.replace(/\.(mp4|flashrec)$/i, "");
+    const save = this.root.querySelector("#ed-save span");
+    if (save) save.textContent = this.recipePath ? "Enregistrer le montage" : "Sauvegarder";
+    if (this.recipePath) {
+      $("#ed-sub").innerHTML = `<span class="ed-recipe">${icon("layers", 13)} <span>Montage sans copie</span></span>  ·  <span>lit</span> « ${esc(this.path.split("\\").pop()!.replace(/\.mp4$/i, ""))} »  ·  ${Math.round(this.tout - this.tin)} s`;
+      return;
+    }
     const d = new Date(i.mtime * 1000);
     const when = `${d.toLocaleDateString("fr-FR")} ${d.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}`;
     $("#ed-sub").textContent = `${when}  ·  ${Math.round(i.duration)} s  ·  ${i.width}×${i.height} ${Math.round(i.fps)} i/s  ·  ${Math.round(i.size / 1e6)} Mo  ·  ${i.tracks.length ? i.tracks.join(", ") : "pas de son"}`;
@@ -1000,7 +1062,8 @@ class Editor {
   }
 
   modified() {
-    return this.tin > 0.05 || this.tout < this.dur - 0.05 || this.tracks.some((t) => t.vol !== 100 || t.muted);
+    if (this.recipePath) return JSON.stringify(this.snapshot()) !== this.savedSnap;
+    return this.tin > 0.05 || this.tout < this.dur - 0.05 || this.tracks.some((t) => t.vol !== 100 || t.muted) || this.hasFx();
   }
 
   updateSave() {
@@ -1120,11 +1183,16 @@ class Editor {
 
   // ---------------------------------------------------------------- sauvegarde
   async askSave(leaving: boolean): Promise<string> {
+    if (this.recipePath) {
+      if (!leaving) return "copy";
+      return dialog("Tu as modifié ce montage", "Enregistrer les changements du montage ?",
+        [["copy", "Enregistrer", true], ["discard", "Ne pas enregistrer"], ["cancel", "Annuler"]]);
+    }
     const btns: [string, string, boolean?][] = [["replace", "Remplacer l'original"], ["copy", "Garder les deux", true]];
     if (leaving) btns.push(["discard", "Ne pas sauvegarder"]);
     btns.push(["cancel", "Annuler"]);
     return dialog(leaving ? "Tu as modifié ce clip" : "Comment sauvegarder ce clip modifié ?",
-      "Remplacer l'original : la version coupée prend sa place.<br>Garder les deux : la version coupée est ajoutée à côté de l'original.", btns);
+      "<span>Remplacer l'original : la version coupée prend sa place.</span><br><span>Garder les deux : la version coupée apparaît à côté de l'original, sans copier la vidéo (elle ne prend presque pas de place).</span>", btns);
   }
 
   async saveClicked() {
@@ -1133,14 +1201,47 @@ class Editor {
     if (c === "replace" || c === "copy") await this.save(c === "replace");
   }
 
+  /** Garder les deux : un montage « recette » de quelques Ko qui lit l'original. */
+  async saveRecipe(): Promise<boolean> {
+    try {
+      const isNew = !this.recipePath;
+      const out = await invoke<string>("save_recipe", { source: this.path, recipe: this.recipeData(), existing: this.recipePath });
+      this.recipePath = out;
+      this.savedSnap = JSON.stringify(this.snapshot());
+      if (!this.closed) { this.updateSave(); this.header(); }
+      ctx.onChanged();
+      ctx.toast(isNew ? "Montage ajouté à tes clips, sans copier la vidéo" : "Montage enregistré");
+      return true;
+    } catch (e) {
+      dialog("Sauvegarde impossible", esc(String(e)), [["ok", "OK", true]]);
+      return false;
+    }
+  }
+
   async save(replace: boolean): Promise<boolean> {
+    if (!replace || this.recipePath) return this.saveRecipe();
+    // les montages qui lisent ce clip deviennent d'abord de vraies vidéos (sinon ils seraient faux)
+    const deps = await invoke<string[]>("clip_dependents", { path: this.path }).catch(() => [] as string[]);
+    if (deps.length) {
+      const c = await dialog("Ce clip sert à des montages",
+        `<span>Montages qui utilisent ce clip :</span> <b>${deps.length}</b><br><br><span>Pour remplacer l'original, ils doivent d'abord devenir de vraies vidéos (ils prendront alors de la place).</span>`,
+        [["bake", "Les transformer, puis remplacer", true], ["cancel", "Annuler"]]);
+      if (c !== "bake") return false;
+      this.setBusy(true, "Création des vidéos des montages…");
+      try { for (const d of deps) await invoke("bake_recipe", { path: d }); }
+      catch (e) { this.setBusy(false); dialog("Impossible", esc(String(e)), [["ok", "OK", true]]); return false; }
+      this.setBusy(false);
+      ctx.onChanged();
+    }
     this.video.pause();
     const pos = this.video.currentTime;
     if (replace) this.releaseFile();
     this.setBusy(true, "Sauvegarde du clip…");
     try {
       const tracks = this.names.map((name, index) => ({ index, name, volume: this.vol(index) }));
-      const out = await invoke<string>("save_edit", { path: this.path, tIn: this.tin, tOut: this.tout, tracks, replace });
+      const out = this.hasFx()
+        ? await invoke<string>("replace_with_effects", { path: this.path, tIn: this.tin, tOut: this.tout, volumes: tracks.map((t) => t.volume), effects: this.settings("hq").effects })
+        : await invoke<string>("save_edit", { path: this.path, tIn: this.tin, tOut: this.tout, tracks, replace });
       this.setBusy(false);
       ctx.toast(replace ? "Clip remplacé par la version modifiée" : "Version modifiée ajoutée à tes clips");
       ctx.onChanged();
@@ -1200,6 +1301,11 @@ class Editor {
       t.textContent = old;
       if (!ok || !name || name === old) return;
       if (this.busy) { ctx.toast("Attends la fin de l'export pour renommer."); return; }
+      if (this.recipePath) {
+        try { this.recipePath = await invoke<string>("rename_clip", { path: this.recipePath, name }); ctx.onChanged(); } catch (e) { ctx.toast(String(e)); }
+        this.header();
+        return;
+      }
       const pos = this.video.currentTime;
       this.releaseFile();
       await new Promise((r) => setTimeout(r, 150));
@@ -1215,11 +1321,13 @@ class Editor {
   }
 
   async remove() {
-    if ((await dialog("Supprimer", "Mettre ce clip à la corbeille ?", [["cancel", "Annuler"], ["yes", "Mettre à la corbeille", true]])) !== "yes") return;
+    const rp = this.recipePath;
+    const q = rp ? "Mettre ce montage à la corbeille ? L'original reste dans tes clips." : "Mettre ce clip à la corbeille ?";
+    if ((await dialog("Supprimer", `<span>${q}</span>`, [["cancel", "Annuler"], ["yes", "Mettre à la corbeille", true]])) !== "yes") return;
     if (this.busy) await invoke("cancel_job");
-    this.releaseFile();
+    if (!rp) this.releaseFile();
     await new Promise((r) => setTimeout(r, 150));
-    if (await invoke<boolean>("delete_clip", { path: this.path })) {
+    if (await trashClip(rp ?? this.path)) {
       ctx.onChanged();
       this.destroy();
       ed = null;

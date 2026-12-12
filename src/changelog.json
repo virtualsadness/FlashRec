@@ -1,5 +1,16 @@
 [
   {
+    "version": "2.2.3",
+    "date": "2026-12-12",
+    "title": "Montages sans copie : fini les vidéos en double",
+    "items": [
+      "« Garder les deux » crée un montage de quelques Ko qui lit l'original, au lieu de copier la vidéo",
+      "Les montages gardent leurs effets (flou, ralenti, zoom) et se rouvrent dans l'éditeur",
+      "Copier un clip dans un dossier ne prend plus de place sur le disque",
+      "L'original d'un montage est protégé : suppression, remplacement et nettoyage automatique en tiennent compte"
+    ]
+  },
+  {
     "version": "2.2.2",
     "date": "2026-12-12",
     "title": "Clips Discord plus nets et réglages adaptés à ton PC",
