@@ -1,4 +1,4 @@
-//! Écriture d'un fichier MP4 (H.264 + pistes AAC), index en tête pour une lecture immédiate.
+//! Écriture d'un fichier MP4 (H.264 ou AV1 + pistes AAC), index en tête pour une lecture immédiate.
 
 use std::io::Write;
 use std::path::Path;
@@ -32,6 +32,80 @@ pub fn is_keyframe(data: &[u8]) -> bool {
     nals(data).iter().any(|n| n[0] & 0x1f == 5)
 }
 
+/// AV1 : lit un entier « leb128 ». Renvoie (valeur, octets lus).
+fn leb128(d: &[u8]) -> Option<(usize, usize)> {
+    let mut v = 0usize;
+    for i in 0..8 {
+        let b = *d.get(i)?;
+        v |= ((b & 0x7f) as usize) << (7 * i);
+        if b & 0x80 == 0 {
+            return Some((v, i + 1));
+        }
+    }
+    None
+}
+
+fn put_leb128(out: &mut Vec<u8>, mut v: usize) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// AV1 : découpe une image en OBU. Renvoie (type, en-tête sans le champ taille, contenu).
+pub fn obus(data: &[u8]) -> Vec<(u8, Vec<u8>, &[u8])> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let h = data[i];
+        let (kind, ext, sized) = ((h >> 3) & 0x0f, h & 0x04 != 0, h & 0x02 != 0);
+        let mut head = vec![h & !0x02];
+        i += 1;
+        if ext {
+            match data.get(i) {
+                Some(e) => head.push(*e),
+                None => break,
+            }
+            i += 1;
+        }
+        let len = if sized {
+            match leb128(&data[i..]) {
+                Some((n, k)) => {
+                    i += k;
+                    n
+                }
+                None => break,
+            }
+        } else {
+            data.len() - i
+        };
+        let end = (i + len).min(data.len());
+        out.push((kind, head, &data[i..end]));
+        i = end;
+    }
+    out
+}
+
+/// AV1 : image clé ? (en-tête d'image : show_existing_frame = 0 et frame_type = KEY_FRAME)
+pub fn av1_is_key(data: &[u8]) -> bool {
+    obus(data).iter().any(|(k, _, p)| (*k == 3 || *k == 6) && p.first().is_some_and(|b| b & 0x80 == 0 && (b >> 5) & 3 == 0))
+}
+
+/// AV1 : OBU réécrite au format MP4 (avec son champ taille).
+fn obu_sized(head: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(payload.len() + 8);
+    v.push(head[0] | 0x02);
+    v.extend_from_slice(&head[1..]);
+    put_leb128(&mut v, payload.len());
+    v.extend_from_slice(payload);
+    v
+}
+
 pub struct Video {
     pub width: u32,
     pub height: u32,
@@ -42,6 +116,8 @@ pub struct Video {
     /// images B : décalage affichage − décodage de chaque image (vide sinon) et retard initial
     pub ctts: Vec<u32>,
     pub delay: u32,
+    /// AV1 : `sps` contient alors l'OBU « en-tête de séquence »
+    pub av1: bool,
 }
 
 impl Video {
@@ -87,8 +163,101 @@ impl Video {
             ctts = pts.iter().zip(&dts).map(|(p, q)| (p - q) as u32).collect();
             delay = d as u32;
         }
-        Video { width, height, sps, pps, samples, ctts, delay }
+        Video { width, height, sps, pps, samples, ctts, delay, av1: false }
     }
+
+    /// AV1 : une image par paquet, sans les délimiteurs ; l'en-tête de séquence est gardé pour « av1C ».
+    pub fn from_av1_packets(width: u32, height: u32, fps: u32, pk: &[(f64, &[u8])]) -> Video {
+        let mut seq = Vec::new();
+        let mut samples = Vec::with_capacity(pk.len());
+        for (i, (t, d)) in pk.iter().enumerate() {
+            let mut buf = Vec::with_capacity(d.len() + 8);
+            for (kind, head, payload) in obus(d) {
+                match kind {
+                    2 | 15 => {} // délimiteur temporel, remplissage
+                    _ => {
+                        let o = obu_sized(&head, payload);
+                        if kind == 1 && seq.is_empty() {
+                            seq = o.clone();
+                        }
+                        buf.extend_from_slice(&o);
+                    }
+                }
+            }
+            let dur = match pk.get(i + 1) {
+                Some((t2, _)) => ((t2 - t) * 90_000.0).round().max(1.0) as u32,
+                None => 90_000 / fps.max(1),
+            };
+            samples.push((buf, dur, av1_is_key(d)));
+        }
+        Video { width, height, sps: seq, pps: Vec::new(), samples, ctts: Vec::new(), delay: 0, av1: true }
+    }
+}
+
+/// Lecteur de bits (en-tête de séquence AV1).
+struct Bits<'a> {
+    d: &'a [u8],
+    i: usize,
+}
+
+impl Bits<'_> {
+    fn get(&mut self, n: u32) -> u32 {
+        let mut v = 0;
+        for _ in 0..n {
+            let b = self.d.get(self.i / 8).map(|x| (x >> (7 - self.i % 8)) & 1).unwrap_or(0);
+            v = (v << 1) | b as u32;
+            self.i += 1;
+        }
+        v
+    }
+}
+
+/// « av1C » : profil, niveau et palier lus dans l'en-tête de séquence (le reste : 8 bits, 4:2:0).
+fn av1c(seq: &[u8]) -> Vec<u8> {
+    let (mut profile, mut level, mut tier) = (0, 8, 0);
+    if let Some((_, _, p)) = obus(seq).into_iter().find(|o| o.0 == 1) {
+        let mut b = Bits { d: p, i: 0 };
+        profile = b.get(3);
+        let _still = b.get(1);
+        if b.get(1) == 1 {
+            level = b.get(5);
+        } else {
+            let timing = b.get(1);
+            let mut dm = 0;
+            let mut buf_len = 0;
+            if timing == 1 {
+                b.get(32);
+                b.get(32);
+                if b.get(1) == 1 {
+                    // num_ticks_per_picture_minus_1 (uvlc)
+                    let mut z = 0;
+                    while b.get(1) == 0 && z < 32 {
+                        z += 1;
+                    }
+                    if z < 32 {
+                        b.get(z);
+                    }
+                }
+                dm = b.get(1);
+                if dm == 1 {
+                    buf_len = b.get(5) + 1;
+                    b.get(32);
+                    b.get(10);
+                }
+            }
+            let idd = b.get(1);
+            let _n = b.get(5);
+            b.get(12);
+            level = b.get(5);
+            if level > 7 {
+                tier = b.get(1);
+            }
+            let _ = (dm, buf_len, idd);
+        }
+    }
+    let mut c = vec![0x81, ((profile as u8) << 5) | (level as u8 & 0x1f), ((tier as u8) << 7) | 0x0c, 0];
+    c.extend_from_slice(seq);
+    c
 }
 
 pub struct Audio {
@@ -279,6 +448,10 @@ fn avc1(v: &Video) -> Vec<u8> {
     e.extend_from_slice(&name);
     e.extend_from_slice(&u16b(0x18));
     e.extend_from_slice(&u16b(0xffff));
+    if v.av1 {
+        e.extend(bx(b"av1C", &av1c(&v.sps)));
+        return bx(b"av01", &e);
+    }
     e.extend(bx(b"avcC", &avcc));
     bx(b"avc1", &e)
 }
@@ -342,7 +515,8 @@ pub fn write(path: &Path, v: &Video, audio: &[Audio]) -> std::io::Result<()> {
             delay: 0,
         });
     }
-    let ftyp = bx(b"ftyp", &cat(&[b"isom".to_vec(), u32b(512).to_vec(), b"isomiso2avc1mp41".to_vec()]));
+    let brands: &[u8] = if v.av1 { b"isomiso2av01mp41" } else { b"isomiso2avc1mp41" };
+    let ftyp = bx(b"ftyp", &cat(&[b"isom".to_vec(), u32b(512).to_vec(), brands.to_vec()]));
 
     // 1er passage : taille de l'index (les décalages occupent toujours 8 octets)
     let fake: Vec<Vec<u64>> = tracks.iter().map(|t| vec![0; t.sizes.len()]).collect();

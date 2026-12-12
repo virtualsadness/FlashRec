@@ -49,7 +49,7 @@ pub unsafe fn enum_mfts(cat: GUID, flags: MFT_ENUM_FLAG, major: GUID, inp: GUID,
     }
 }
 
-fn friendly(a: &IMFActivate) -> String {
+pub fn friendly(a: &IMFActivate) -> String {
     unsafe {
         let mut p = PWSTR::null();
         let mut n = 0u32;
@@ -288,6 +288,8 @@ pub struct VideoEnc {
     events: Option<IMFMediaEventGenerator>,
     need: u32,
     pub hw: bool,
+    /// AV1 (export Discord) au lieu de H.264
+    pub av1: bool,
     pub name: String,
     pub w: u32,
     pub h: u32,
@@ -329,19 +331,36 @@ impl VideoEnc {
 
     /// `bits` : débit imposé (export à poids garanti), sinon selon la qualité.
     pub fn new_with(gpu: &Gpu, w: u32, h: u32, fps: u32, quality: &str, bits: Option<u32>, skip_hw: usize) -> Result<VideoEnc> {
+        Self::new_codec(gpu, w, h, fps, quality, bits, skip_hw, false)
+    }
+
+    /// La carte graphique sait-elle encoder en AV1 (RTX 40/50, Radeon RX 7000+, Intel Arc) ?
+    pub fn has_av1() -> bool {
+        mf_start();
+        unsafe {
+            !enum_mfts(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, MFMediaType_Video, MFVideoFormat_NV12, MFVideoFormat_AV1)
+                .is_empty()
+        }
+    }
+
+    /// `av1` : encodeur AV1 de la carte uniquement (pas de secours logiciel : l'appelant revient au H.264).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_codec(gpu: &Gpu, w: u32, h: u32, fps: u32, quality: &str, bits: Option<u32>, skip_hw: usize, av1: bool) -> Result<VideoEnc> {
         let (w, h) = (even(w), even(h));
-        let hw_list = unsafe {
-            enum_mfts(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, MFMediaType_Video, MFVideoFormat_NV12, MFVideoFormat_H264)
-        };
+        let out_fmt = if av1 { MFVideoFormat_AV1 } else { MFVideoFormat_H264 };
+        let hw_list = unsafe { enum_mfts(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, MFMediaType_Video, MFVideoFormat_NV12, out_fmt) };
         let mut last = windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
         for a in hw_list.iter().skip(skip_hw) {
-            match Self::open(gpu, a, true, w, h, fps, quality, bits) {
+            match Self::open(gpu, a, true, w, h, fps, quality, bits, av1) {
                 Ok(e) => return Ok(e),
                 Err(e) => {
                     crate::recorder::log_event(&format!("encodeur {} refusé : {e}", friendly(a)));
                     last = e;
                 }
             }
+        }
+        if av1 {
+            return Err(last);
         }
         // secours : encodeur logiciel de Windows, réglé léger
         let sw = unsafe {
@@ -350,7 +369,7 @@ impl VideoEnc {
         let s = (1280.0 / w as f64).min(720.0 / h as f64).min(1.0);
         let (sw_w, sw_h) = (even((w as f64 * s) as u32), even((h as f64 * s) as u32));
         for a in &sw {
-            match Self::open(gpu, a, false, sw_w, sw_h, fps.min(30), quality, bits) {
+            match Self::open(gpu, a, false, sw_w, sw_h, fps.min(30), quality, bits, false) {
                 Ok(e) => return Ok(e),
                 Err(e) => last = e,
             }
@@ -360,7 +379,7 @@ impl VideoEnc {
 
 
     #[allow(clippy::too_many_arguments)]
-    fn open(gpu: &Gpu, a: &IMFActivate, hw: bool, w: u32, h: u32, fps: u32, quality: &str, bits: Option<u32>) -> Result<VideoEnc> {
+    fn open(gpu: &Gpu, a: &IMFActivate, hw: bool, w: u32, h: u32, fps: u32, quality: &str, bits: Option<u32>, av1: bool) -> Result<VideoEnc> {
         unsafe {
             let mft: IMFTransform = a.ActivateObject()?;
             let mut manager = None;
@@ -389,10 +408,12 @@ impl VideoEnc {
                     let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &var_u32(0));
                     if export {
                         // petit débit (Discord) : l'encodeur prend son temps, ça reste rapide ; au-delà, peu de gain et 2× plus lent
-                        if rate < 4_000_000 {
+                        if rate < 4_000_000 || av1 {
                             let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &var_u32(100));
                         }
-                        let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &var_u32(1));
+                        if !av1 {
+                            let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &var_u32(1));
+                        }
                         let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &var_u32(0));
                         let _ = api.SetValue(&CODECAPI_AVEncCommonLowLatency, &var_u32(0));
                     }
@@ -401,13 +422,15 @@ impl VideoEnc {
             settings();
             let ot = MFCreateMediaType()?;
             ot.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            ot.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            ot.SetGUID(&MF_MT_SUBTYPE, if av1 { &MFVideoFormat_AV1 } else { &MFVideoFormat_H264 })?;
             ot.SetUINT32(&MF_MT_AVG_BITRATE, rate)?;
             ot.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
             ot.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1)?;
             ot.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
             ot.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            ot.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            if !av1 {
+                ot.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            }
             ot.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
             ot.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
             mft.SetOutputType(0, &ot, 0)?;
@@ -434,6 +457,7 @@ impl VideoEnc {
                 events,
                 need: 0,
                 hw,
+                av1,
                 name,
                 w,
                 h,
@@ -525,7 +549,7 @@ impl VideoEnc {
 
     fn flush(&mut self, out: &mut Vec<Packet>) {
         for (ts, data) in self.raw.drain(..) {
-            let key = super::mp4::is_keyframe(&data);
+            let key = if self.av1 { super::mp4::av1_is_key(&data) } else { super::mp4::is_keyframe(&data) };
             out.push(Packet { t: self.base + ts as f64 / 1e7, key, data });
         }
     }

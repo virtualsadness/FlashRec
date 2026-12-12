@@ -1,5 +1,15 @@
 [
   {
+    "version": "2.2.2",
+    "date": "2026-12-12",
+    "title": "Clips Discord plus nets et réglages adaptés à ton PC",
+    "items": [
+      "Format AV1 pour Discord : 1080p à 60 i/s dans 10 Mo, au lieu de 720p (cartes RTX 40/50, Radeon RX 7000, Intel Arc)",
+      "FlashRec analyse ton PC (carte graphique, processeur, mémoire, écran) et te conseille les bons réglages",
+      "Nouvelle carte « Ton PC » dans les Réglages, avec un bouton pour appliquer les réglages conseillés"
+    ]
+  },
+  {
     "version": "2.2.1",
     "date": "2026-12-12",
     "title": "Nouvel éditeur façon montage",

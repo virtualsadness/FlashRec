@@ -1,6 +1,6 @@
 [package]
 name = "flashrec"
-version = "2.2.1"
+version = "2.2.2"
 description = "FlashRec : enregistreur replay pour Windows"
 authors = ["FlashRec"]
 edition = "2024"
@@ -46,6 +46,8 @@ features = [
   "Win32_Graphics_Gdi",
   "Win32_System_DataExchange",
   "Win32_System_Memory",
+  "Win32_System_Registry",
+  "Win32_System_SystemInformation",
   "Win32_System_Ole",
   "Win32_UI_Shell",
   "Win32_Security",

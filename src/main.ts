@@ -299,6 +299,10 @@ function buildPages() {
     <div class="page" id="page-settings">
       <h1>Réglages</h1>
       <div class="sub">Tout est appliqué immédiatement</div>
+      <div class="card" id="pc-card">
+        <h2>Ton PC</h2><div class="sep"></div>
+        <div id="pc-body"><div class="small">Analyse de ton PC…</div></div>
+      </div>
       ${settingsCardsHtml()}
       <div class="card">
         <h2>Enregistrement</h2><div class="sep"></div>
@@ -363,6 +367,8 @@ function buildPages() {
         <div class="small" style="margin:-4px 0 0 164px">Ils vont à la corbeille (récupérables). Jamais les favoris ni les clips rangés dans un dossier.</div>
       </div>
     </div>`;
+
+  renderPc();
 
   // enregistrement
   for (const id of ["quality", "fps"]) {
@@ -655,6 +661,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     notify("info", "Vieux clips mis à la corbeille", { body: "Nettoyage automatique (réglable dans Réglages → Comportement). Ils sont récupérables dans la corbeille de Windows." });
     refreshAll();
   });
+  askReco();
   askStats();
   listen("screenshot", () => { toast("Capture d'écran enregistrée et copiée (Ctrl+V pour la coller)"); refreshCaptures(); });
   $("#recmenu").onclick = () => openRecMenu();
@@ -667,6 +674,87 @@ window.addEventListener("DOMContentLoaded", async () => {
   fx.setRunning(document.hasFocus());
   document.addEventListener("contextmenu", (e) => e.preventDefault());
 });
+
+// ------------------------------------------------------------------ analyse du PC
+type Analysis = {
+  hw: { gpu: string; vendor: string; vram_gb: number; encoders: { h264: string | null; hevc: string | null; av1: string | null };
+    cpu: string; threads: number; ram_gb: number; screen_w: number; screen_h: number; screen_hz: number; tier: string };
+  reco: { fps: number; quality: string; discord_av1: boolean; why: string[] };
+};
+let pcInfo: Analysis | null = null;
+const getPc = async () => (pcInfo ??= await invoke<Analysis>("pc_analysis"));
+const QUAL: Record<string, string> = { balanced: "Équilibrée", high: "Haute", ultra: "Ultra" };
+const TIER: Record<string, string> = { haut: "Puissant", moyen: "Correct", bas: "Léger" };
+const go1 = (n: number) => (Math.round(n * 10) / 10).toString().replace(".", ",");
+
+/** Réglages conseillés : [nom, conseillé, actuel, pourquoi] */
+function recoRows(a: Analysis): [string, string, string, string][] {
+  const r = a.reco;
+  return [
+    ["Fluidité", `${r.fps} images/s`, `${cfg.fps} images/s`, r.why[0]],
+    ["Qualité d'image", QUAL[r.quality], QUAL[cfg.quality] ?? cfg.quality, r.why[1]],
+    ["Format Discord", r.discord_av1 ? "AV1" : "H.264", cfg.discord_av1 ? "AV1" : "H.264", r.why[2]],
+  ];
+}
+const recoApplied = (a: Analysis) => recoRows(a).every(([, x, y]) => x === y);
+
+async function applyReco() {
+  const a = await getPc();
+  await setCfg("fps", a.reco.fps);
+  await setCfg("quality", a.reco.quality);
+  await setCfg("discord_av1", a.reco.discord_av1);
+  await setCfg("reco_done", true);
+  for (const id of ["quality", "fps"]) { const el = document.querySelector<HTMLSelectElement>("#" + id); if (el) el.value = String(cfg[id]); }
+  renderPc();
+  toast("Réglages conseillés appliqués");
+}
+
+async function renderPc() {
+  const body = document.querySelector("#pc-body");
+  if (!body) return;
+  let a: Analysis;
+  try { a = await getPc(); } catch { body.innerHTML = `<div class="small">Analyse impossible</div>`; return; }
+  const h = a.hw;
+  const enc = (n: string, v: string | null) => `<span class="pc-enc${v ? " ok" : ""}" title="${v ?? ""}">${v ? icon("check", 13) : "✕"} ${n}</span>`;
+  const row = (l: string, v: string) => `<div class="row"><label>${l}</label><span class="pc-val">${v}</span></div>`;
+  const ok = recoApplied(a);
+  body.innerHTML = `
+    ${row("Carte graphique", `<b>${h.gpu || "inconnue"}</b>${h.vram_gb >= 0.5 ? ` · ${h.vram_gb >= 3 ? Math.round(h.vram_gb) : go1(h.vram_gb)} Go` : ""} <span class="pc-tier ${h.tier}">${TIER[h.tier]}</span>`)}
+    ${row("Encodeurs vidéo", enc("H.264", h.encoders.h264) + enc("HEVC", h.encoders.hevc) + enc("AV1", h.encoders.av1))}
+    ${row("Processeur", `${h.cpu || "inconnu"} · ${h.threads} <span>threads</span>`)}
+    ${row("Mémoire", `${Math.round(h.ram_gb)} Go`)}
+    ${row("Écran", `${h.screen_w}×${h.screen_h} · ${h.screen_hz} Hz`)}
+    <h3 class="pc-h3">Réglages conseillés</h3>
+    <div class="pc-reco">${recoRows(a).map(([n, x, y, w]) => `
+      <div class="pc-r${x === y ? " same" : ""}"><div class="pc-n">${n}</div><div class="pc-x"><b>${x}</b>${x === y ? ` ${icon("check", 14)}` : `<span class="small"><span>actuel</span> ${y}</span>`}</div>
+      <div class="small pc-w">${w}</div></div>`).join("")}</div>
+    <div class="pc-foot">
+      ${ok ? `<span class="pc-done">${icon("check", 16)} Tu utilises les réglages conseillés</span>` : `<button class="btn primary" id="pc-apply">Appliquer les réglages conseillés</button>`}
+      <span class="small">Analyse faite sur ton PC : rien n'est envoyé.</span>
+    </div>`;
+  document.querySelector<HTMLButtonElement>("#pc-apply")?.addEventListener("click", applyReco);
+}
+
+/** Une seule fois : propose les réglages conseillés pour ce PC. */
+function askReco() {
+  if (cfg.reco_done) return;
+  setTimeout(async () => {
+    if (document.querySelector(".modal-bg")) return askReco();
+    const a = await getPc().catch(() => null);
+    if (!a) return;
+    if (recoApplied(a)) { await setCfg("reco_done", true); return; }
+    const list = recoRows(a).filter(([, x, y]) => x !== y).map(([n, x, y]) => `<li><b>${n}</b><br><span>${y}</span> → <b>${x}</b></li>`).join("");
+    const c = await dialog("Réglages conseillés pour ton PC",
+      `<span>FlashRec a analysé ton PC. Voici ce qu'il conseille :</span><br><br>
+      <b>${a.hw.gpu || "Carte graphique"}</b> · <span class="pc-tier ${a.hw.tier}">${TIER[a.hw.tier]}</span>
+      <ul style="margin:10px 0 10px 18px">${list}</ul>
+      <span>Tu pourras toujours changer ces réglages, ou revoir l'analyse dans Réglages → Ton PC.</span>`,
+      [["no", "Garder mes réglages"], ["yes", "Appliquer", true]]);
+    if (c === "cancel") return;
+    if (c === "yes") await applyReco();
+    else await setCfg("reco_done", true);
+  }, 6_000);
+}
 
 // ------------------------------------------------------------------ auto-test (développement)
 /** Une seule fois : demande si l'utilisateur veut bien être compté (anonymement). */
@@ -705,6 +793,16 @@ async function selftest() {
     // auto-test 2.2 : ARG editor | lib | settings
     const arg = await invoke<string>("selftest_mode_arg");
     await new Promise((r) => setTimeout(r, 1200));
+    if (arg === "pc") {
+      go("settings");
+      const a = await getPc();
+      await invoke("selftest_log", { msg: "pc : " + JSON.stringify(a) }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 7000));
+      document.querySelector<HTMLButtonElement>(".modal-bg button.primary, .modal-bg .btn.primary, .modal-bg button:last-child")?.click();
+      await new Promise((r) => setTimeout(r, 800));
+      await invoke("selftest_log", { msg: `après : fps=${cfg.fps} qualité=${cfg.quality} av1=${cfg.discord_av1} reco_done=${cfg.reco_done}` }).catch(() => {});
+      return;
+    }
     if (arg === "settings") {
       go("settings");
       await new Promise((r) => setTimeout(r, 300));

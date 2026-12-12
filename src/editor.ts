@@ -255,6 +255,8 @@ class Editor {
               <option value="sharp">Netteté (lire pseudos / détails)</option><option value="smooth">Fluidité (60 i/s)</option></select></div>
             <label class="switch" style="margin:6px 0 4px" title="Filtre CAS (AMD FidelityFX) : image plus nette, utile après compression">
               <input type="checkbox" id="ed-sharp"><span class="track"></span><span>Améliorer la netteté</span></label>
+            <label class="switch" id="ed-av1w" style="margin:2px 0 4px;display:none" title="Format AV1 : image plus nette et 60 i/s dans la même taille. Lu par Discord sur PC et les téléphones récents ; certains vieux téléphones ne le lisent pas.">
+              <input type="checkbox" id="ed-av1"><span class="track"></span><span>Format AV1 (plus net, 60 i/s)</span></label>
             <div class="sep" style="margin:12px 0"></div>
             <button class="big" data-preset="hq"><b>Haute qualité</b><span>H.264, poids libre</span></button>
             <button class="big" data-preset="max"><b>Qualité maximale</b><span>très lourd</span></button>
@@ -344,6 +346,10 @@ class Editor {
     const sharp = $<HTMLInputElement>("#ed-sharp");
     sharp.checked = !!cfg.sharpen;
     sharp.onchange = () => { ctx.setCfg("sharpen", sharp.checked); this.updatePlan(); };
+    const av1 = $<HTMLInputElement>("#ed-av1");
+    av1.checked = !!cfg.discord_av1;
+    av1.onchange = () => { ctx.setCfg("discord_av1", av1.checked); this.updatePlan(); };
+    invoke<boolean>("av1_supported").then((ok) => { $("#ed-av1w").style.display = ok ? "" : "none"; }).catch(() => {});
     $("#ed-discord").onclick = () => this.export("discord");
     this.root.querySelectorAll<HTMLElement>(".big").forEach((b) => (b.onclick = () => (b.dataset.preset === "custom" ? this.exportCustom() : this.export(b.dataset.preset!))));
     $("#ed-cancel").onclick = () => invoke("cancel_job");
@@ -1008,7 +1014,7 @@ class Editor {
     return {
       preset, t_in: this.tin, t_out: this.tout, volumes: this.names.map((_, i) => this.vol(i)),
       target_mb: Number(cfg.discord_limit_mb) || 10, height: null as number | null, fps: null as number | null,
-      priority: cfg.discord_priority === "smooth" ? "smooth" : "sharp", sharpen: !!cfg.sharpen, codec: "h264", cq: 18,
+      priority: cfg.discord_priority === "smooth" ? "smooth" : "sharp", sharpen: !!cfg.sharpen, codec: preset === "discord" && cfg.discord_av1 ? "av1" : "h264", cq: 18,
       effects: {
         blur: this.fx.blur,
         passage: this.fx.slow ? { a: this.fx.slow.a, b: this.fx.slow.b, speed: this.fx.slow.k, zoom: 1 } : null,

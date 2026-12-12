@@ -23,6 +23,8 @@ fn defaults() -> Map<String, Value> {
         "clips_dir": "",
         "discord_limit_mb": 10,
         "discord_priority": "sharp",
+        "discord_av1": false,
+        "reco_done": false,
         "sharpen": false,
         "editor_loop": true,
         "theme": "rouge",

@@ -2,6 +2,7 @@ mod audio;
 mod config;
 mod discord;
 mod editor;
+mod hardware;
 mod hotkeys;
 mod library;
 mod native;
@@ -338,6 +339,19 @@ fn watch_audio(path: String) -> Result<Vec<String>, String> {
 #[tauri::command(async)]
 fn editor_frames(path: String, duration: f64) -> Result<Vec<String>, String> {
     Ok(editor::extract_frames(std::path::Path::new(&path), duration, 14))
+}
+
+/// Analyse du PC et réglages conseillés (calculée une fois).
+#[tauri::command(async)]
+fn pc_analysis() -> hardware::Analysis {
+    static A: std::sync::OnceLock<hardware::Analysis> = std::sync::OnceLock::new();
+    A.get_or_init(hardware::analyse).clone()
+}
+
+/// L'export Discord peut-il se faire en AV1 sur ce PC ?
+#[tauri::command]
+fn av1_supported() -> bool {
+    editor::av1_ok()
 }
 
 #[tauri::command(async)]
@@ -677,6 +691,36 @@ pub fn run() {
             }
             app.manage(Core { cfg, rec: rec.clone(), keys, job: Default::default() });
             rec.start();
+            if cfg!(debug_assertions) && std::env::var("FLASHREC_SELFTEST").as_deref() == Ok("nvtest") {
+                // banc d'essai qualité : FLASHREC_SELFTEST_ARG = "fichier|début|fin|Mo|priorité"
+                let app2 = app.handle().clone();
+                std::thread::spawn(move || {
+                    let log = |m: String| {
+                        use std::io::Write as _;
+                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(config::local_dir().join("selftest.log")) {
+                            let _ = writeln!(f, "{m}");
+                        }
+                    };
+                    let arg = std::env::var("FLASHREC_SELFTEST_ARG").unwrap_or_default();
+                    let a: Vec<&str> = arg.split('|').collect();
+                    let p = std::path::PathBuf::from(a[0]);
+                    let num = |i: usize| a.get(i).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+                    match editor::media_info(&p) {
+                        Ok(info) => {
+                            let s = editor::ExportSettings {
+                                preset: "discord".into(), t_in: num(1), t_out: num(2), volumes: vec![1.0; info.tracks.len()], target_mb: num(3),
+                                height: None, fps: None, priority: a.get(4).unwrap_or(&"sharp").to_string(), sharpen: false, codec: a.get(5).unwrap_or(&"h264").to_string(), cq: 18,
+                                effects: Default::default(),
+                            };
+                            let t = std::time::Instant::now();
+                            let r = editor::export(&app2, &job_fx(), &p, &info, &s, &p.parent().unwrap().join("nvtest"));
+                            log(format!("SORTIE {:?} en {} ms", r, t.elapsed().as_millis()));
+                        }
+                        Err(e) => log(format!("SORTIE Err(infos {e})")),
+                    }
+                    log("FIN".into());
+                });
+            }
             if cfg!(debug_assertions) && std::env::var("FLASHREC_SELFTEST").as_deref() == Ok("edit") {
                 // auto-test de l'éditeur sans FFmpeg, sur les clips de <clips>\edit
                 let (app2, clips) = (app.handle().clone(), app.state::<Core>().cfg.clips_dir());
@@ -835,7 +879,7 @@ pub fn run() {
             get_config, set_config, rec_status, toggle_pause, save_clip, take_screenshot, hotkeys_suspend,
             hotkeys_resume, buffered_seconds, clips_dir, open_captures, list_clips, list_folders, clip_thumb,
             create_folder, rename_folder, delete_folder, copy_to_folder, rename_clip, delete_clip, copy_clip,
-            capture_sources, set_autostart, rec_sources, editor_open, editor_frames, export_plan, export_clip, save_edit,
+            capture_sources, set_autostart, rec_sources, editor_open, editor_frames, export_plan, av1_supported, pc_analysis, export_clip, save_edit,
             cancel_job, selftest_mode, selftest_log, discord_account, discord_login, discord_logout, presence_info, app_version, import_background, list_backgrounds, delete_background, selftest_mode_arg, captures_dir, list_captures, copy_capture, delete_capture, watch_audio,
             make_montage, set_favorite, send_webhook, open_discord_channel
         ])
