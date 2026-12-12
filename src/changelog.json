@@ -1,5 +1,13 @@
 [
   {
+    "version": "2.2.5",
+    "date": "2026-12-12",
+    "title": "Correctif : le bouton Amélioration IA fonctionne",
+    "items": [
+      "Le bouton « Amélioration IA (4K) » lance bien l'IA au lieu d'afficher « Export impossible »"
+    ]
+  },
+  {
     "version": "2.2.4",
     "date": "2026-12-12",
     "title": "Amélioration IA en 4K, avec comparaison avant / après",

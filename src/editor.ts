@@ -393,7 +393,7 @@ class Editor {
     invoke<boolean>("av1_supported").then((ok) => { $("#ed-av1w").style.display = ok ? "" : "none"; }).catch(() => {});
     $("#ed-discord").onclick = () => this.export("discord");
     $("#ed-ai").onclick = () => this.aiEnhance();
-    this.root.querySelectorAll<HTMLElement>(".big").forEach((b) => (b.onclick = () => (b.dataset.preset === "custom" ? this.exportCustom() : this.export(b.dataset.preset!))));
+    this.root.querySelectorAll<HTMLElement>(".big[data-preset]").forEach((b) => (b.onclick = () => (b.dataset.preset === "custom" ? this.exportCustom() : this.export(b.dataset.preset!))));
     $("#ed-cancel").onclick = () => invoke("cancel_job");
 
     // pistes

@@ -854,6 +854,10 @@ async function selftest() {
       const edOf = (await import("./editor"))._ed;
       for (let i = 0; i < 100 && !(edOf()?.info); i++) await new Promise((r) => setTimeout(r, 100));
       const e = edOf(); e.tin = 33; e.tout = 38; e.commit?.(); e.updatePlan?.();
+      await new Promise((r) => setTimeout(r, 500));
+      document.querySelector<HTMLButtonElement>("#ed-ai")!.click();   // vrai clic sur le bouton
+      await new Promise((r) => setTimeout(r, 800));
+      await invoke("selftest_log", { msg: `fenêtre : ${document.querySelector(".modal h2, .modal .title, .modal b")?.textContent} | ${document.querySelector(".modal")?.textContent?.slice(0, 160)}` });
       return;
     }
     if (arg === "recipelib") {

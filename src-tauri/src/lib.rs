@@ -769,8 +769,8 @@ pub fn run() {
                     match editor::media_info(&p) {
                         Ok(info) => {
                             let s = editor::ExportSettings {
-                                preset: "discord".into(), t_in: num(1), t_out: num(2), volumes: vec![1.0; info.tracks.len()], target_mb: num(3),
-                                height: None, fps: None, priority: a.get(4).unwrap_or(&"sharp").to_string(), sharpen: false, codec: a.get(5).unwrap_or(&"h264").to_string(), cq: 18,
+                                preset: if a.get(6).is_some() { "custom".into() } else { "discord".into() }, t_in: num(1), t_out: num(2), volumes: vec![1.0; info.tracks.len()], target_mb: num(3),
+                                height: a.get(6).and_then(|x| x.parse::<u32>().ok()), fps: None, priority: a.get(4).unwrap_or(&"sharp").to_string(), sharpen: a.get(7) == Some(&"sharp"), codec: a.get(5).unwrap_or(&"h264").to_string(), cq: 16,
                                 effects: Default::default(),
                             };
                             let t = std::time::Instant::now();
