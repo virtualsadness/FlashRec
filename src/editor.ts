@@ -29,7 +29,13 @@ export type EditorCtx = {
   setCfg: (k: string, v: unknown) => Promise<void>;
   onClose: () => void;
   onChanged: () => void; // bibliothèque / exports à rafraîchir
+  openClip?: (path: string) => void; // ouvre un clip dans le lecteur
 };
+
+/** Niveau de la carte graphique (pour estimer la durée de l'amélioration IA). */
+let pcTier = "";
+invoke<{ hw: { tier: string } }>("pc_analysis").then((a) => (pcTier = a.hw.tier)).catch(() => {});
+const fmtMin = (s: number) => (s < 60 ? "< 1 min" : `≈ ${Math.round(s / 60)} min`);
 
 const RULER_H = 22, FRAMES_H = 46, LANE_H = 40;
 const COLORS: Record<string, string> = { FiveM: "#ff9a3c", "GTA V": "#ff9a3c", Discord: "#7983f5", Micro: "#3ddc84", "Son du PC": "#5cc8ff" };
@@ -294,7 +300,8 @@ class Editor {
             <div class="sep" style="margin:12px 0"></div>
             <button class="big" data-preset="hq"><b>Haute qualité</b><span>H.264, poids libre</span></button>
             <button class="big" data-preset="max"><b>Qualité maximale</b><span>très lourd</span></button>
-            <button class="big" data-preset="custom"><b>Personnalisé…</b><span>poids, résolution, 4K</span></button>
+            <button class="big" data-preset="custom"><b>Personnalisé…</b><span>poids, résolution, images/s</span></button>
+            <button class="big ai" id="ed-ai" style="display:none" title="Real-ESRGAN : l'IA redessine chaque image en 4K (texte, pseudos, détails plus nets)"><b>${icon("starfill", 14)} <span>Amélioration IA (4K)</span></b><span id="ed-aisub"></span></button>
             <div class="small" id="ed-mix" style="margin-top:8px"></div>
             <div id="ed-prog" style="display:none">
               <div class="bar"><div id="ed-bar"></div></div>
@@ -385,6 +392,7 @@ class Editor {
     av1.onchange = () => { ctx.setCfg("discord_av1", av1.checked); this.updatePlan(); };
     invoke<boolean>("av1_supported").then((ok) => { $("#ed-av1w").style.display = ok ? "" : "none"; }).catch(() => {});
     $("#ed-discord").onclick = () => this.export("discord");
+    $("#ed-ai").onclick = () => this.aiEnhance();
     this.root.querySelectorAll<HTMLElement>(".big").forEach((b) => (b.onclick = () => (b.dataset.preset === "custom" ? this.exportCustom() : this.export(b.dataset.preset!))));
     $("#ed-cancel").onclick = () => invoke("cancel_job");
 
@@ -1087,6 +1095,7 @@ class Editor {
   }
 
   updatePlan() {
+    this.aiUpdate();
     const lbl = this.root.querySelector("#ed-dlabel");
     if (!lbl) return;
     const mb = Number(ctx.cfg().discord_limit_mb) || 10;
@@ -1109,11 +1118,63 @@ class Editor {
     this.updateSave();
   }
 
+  /** secondes restantes annoncées par l'amélioration IA (-1 : inconnu) */
+  etaSecs = -1;
+
   progress(pct: number, text: string) {
     const bar = this.root.querySelector("#ed-bar") as HTMLElement | null;
     if (!bar) return;
     bar.style.width = `${pct}%`;
-    (this.root.querySelector("#ed-ptext") as HTMLElement).textContent = `${text}  ${pct} %`;
+    const eta = this.etaSecs >= 0 && pct < 98 ? `  ·  ${fmtMin(this.etaSecs).replace("≈", "~")}` : "";
+    (this.root.querySelector("#ed-ptext") as HTMLElement).textContent = `${text}  ${pct} %${eta}`;
+  }
+
+  /** Durée estimée de l'amélioration IA de la sélection, en secondes. */
+  aiSecs() {
+    if (!this.info) return 0;
+    const perFrame = (pcTier === "haut" ? 0.33 : pcTier === "bas" ? 2.2 : 0.9) * (this.info.width * this.info.height) / (1920 * 1080);
+    return (this.tout - this.tin) * Math.max(1, this.info.fps) * perFrame + 5;
+  }
+
+  aiUpdate() {
+    const b = this.root.querySelector<HTMLElement>("#ed-ai");
+    if (!b || !this.info) return;
+    b.style.display = this.info.height <= 1440 ? "" : "none";
+    (this.root.querySelector("#ed-aisub") as HTMLElement).textContent = `${fmtMin(this.aiSecs())} · ${this.info.height}p → 4K`;
+  }
+
+  /** Amélioration IA (Real-ESRGAN) de la sélection : nouvelle vidéo à côté de l'original. */
+  async aiEnhance() {
+    if (this.busy || !this.info || this.tout - this.tin < 0.3) return;
+    const c = await dialog("Amélioration IA",
+      `<span>L'IA redessine chaque image de la sélection et l'agrandit en 4K : texte, pseudos et détails deviennent plus nets.</span><br><br>
+       <span>Durée estimée sur ton PC :</span> <b>${fmtMin(this.aiSecs())}</b><br><br>
+       <span>Le clip d'origine ne change pas : la version améliorée est ajoutée à côté.</span><br>
+       <span>Évite de jouer pendant ce temps : la carte graphique travaille à fond.</span>`,
+      [["cancel", "Annuler"], ["go", "Lancer l'amélioration", true]]);
+    if (c !== "go") return;
+    this.video.pause();
+    this.etaSecs = -1;
+    this.setBusy(true, "Amélioration IA…");
+    const un = await listen<{ secs: number }>("job-eta", (e) => (this.etaSecs = e.payload.secs));
+    try {
+      const out = await invoke<string>("ai_enhance", { path: this.path, tIn: this.tin, tOut: this.tout, volumes: this.names.map((_, i) => this.vol(i)) });
+      un();
+      this.etaSecs = -1;
+      ctx.onChanged();
+      if (this.closed) { ctx.toast("Amélioration IA terminée : la version améliorée est dans tes clips"); return; }
+      this.setBusy(false);
+      const v = await dialog("Amélioration terminée",
+        "<span>La version améliorée est dans tes clips, à côté de l'original. Glisse la barre sur la vidéo pour comparer avant / après.</span>",
+        [["later", "Plus tard"], ["see", "Voir avant / après", true]]);
+      if (v === "see") ctx.openClip?.(out);
+    } catch (e) {
+      un();
+      this.etaSecs = -1;
+      if (this.closed) return;
+      this.setBusy(false);
+      if (!String(e).includes("annulé")) dialog("Amélioration impossible", esc(String(e)), [["ok", "OK", true]]);
+    }
   }
 
   async export(preset: string, s = this.settings(preset)) {
@@ -1147,14 +1208,14 @@ class Editor {
     const body = `
       <div class="row"><label>Poids maximum</label><div class="stepper"><input id="cx-mb" type="number" min="0" max="100000" value="0"><span>Mo</span></div></div>
       <div class="presets" style="margin:0 0 8px 164px">${[0, 10, 25, 50, 100, 500].map((v) => `<button class="preset" data-mb="${v}">${v ? v + " Mo" : "Libre"}</button>`).join("")}</div>
-      <div class="row"><label>Résolution</label><select id="cx-res"><option value="">Auto / source</option><option value="2160">2160p — agrandi 4K (upscale)</option>
+      <div class="row"><label>Résolution</label><select id="cx-res"><option value="">Auto / source</option>
         <option value="1440">1440p</option><option value="1080">1080p</option><option value="900">900p</option><option value="720">720p</option>
         <option value="540">540p</option><option value="480">480p</option></select></div>
       <div class="row"><label>Images/s</label><select id="cx-fps"><option value="">Source</option><option value="60">60</option><option value="30">30</option></select></div>
       <div class="row"><label>Qualité (poids libre)</label><input type="range" id="cx-cq" min="10" max="32" value="18" style="flex:1"><span id="cx-cql" class="small" style="width:120px"></span></div>
       <label class="switch" style="margin:8px 0"><input type="checkbox" id="cx-sharp" ${ctx.cfg().sharpen ? "checked" : ""}><span class="track"></span><span>Améliorer la netteté</span></label>
-      <div class="small" style="margin-top:6px">Avec un poids maximum, la résolution « Auto » garde l'image la plus lisible possible.
-        L'upscale 4K agrandit et renforce la netteté, mais n'invente pas de détails.</div>`;
+      <div class="small" style="margin-top:6px"><span>Avec un poids maximum, la résolution « Auto » garde l'image la plus lisible possible.</span>
+        <span>Pour une vraie 4K, utilise « Amélioration IA (4K) ».</span></div>`;
     const p = dialog("Export personnalisé", body, [["cancel", "Annuler"], ["ok", "Exporter", true]]);
     const m = document.querySelector(".modal")!;
     const q = <T extends HTMLElement>(s: string) => m.querySelector(s) as T;

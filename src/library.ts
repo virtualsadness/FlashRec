@@ -11,6 +11,8 @@ export type Clip = {
   apps: string[]; tracks: string[]; thumb: string; fav: boolean;
   /** montage sans copie : sa recette et l'original qu'il lit */
   recipe?: { t_in: number; t_out: number; volumes: number[]; effects: any } | null; src?: string;
+  /** version améliorée par l'IA : l'original et l'heure de l'original où elle commence */
+  ai_src?: string; ai_t?: number;
 };
 type Folder = { name: string; count: number };
 
@@ -55,6 +57,7 @@ function card(c: Clip, exportMode = false): HTMLElement {
   el.innerHTML = `
     <div class="th">${c.thumb ? `<img src="${convertFileSrc(c.thumb)}" loading="lazy">` : ""}
       <div class="play">${icon("play", 20)}</div><span class="dur">${c.duration ? fmtDur(c.duration) : ""}</span>
+      ${c.ai_src ? `<span class="recipe-badge ai-badge" title="Amélioration IA : ouvre-la pour comparer avant / après">${icon("starfill", 11)}<span>IA</span></span>` : ""}
       ${c.recipe ? `<span class="recipe-badge" title="Montage sans copie : il lit l'original, il ne prend presque pas de place">${icon("layers", 12)}<span>Montage</span></span>` : ""}
       ${exportMode ? "" : `<button class="fav${c.fav ? " on" : ""}" title="${c.fav ? "Retirer des favoris" : "Favori : jamais supprimé par le nettoyage automatique"}">${icon(c.fav ? "starfill" : "star", 16)}</button>`}
       <div class="pick"><b></b></div></div>
@@ -144,6 +147,7 @@ function clipMenu(e: MouseEvent, c: Clip, exportMode: boolean) {
     items.push(["layers", "Assembler avec d'autres clips…", () => { startPicking(); togglePick(c.path); }]);
   }
   items.unshift(["discord", "Partager sur Discord (Ctrl+V)", () => shareDiscord(c)]);
+  if (!c.recipe && !c.ai_src) items.push(["starfill", "Améliorer avec l'IA (4K)", () => aiFromMenu(c)]);
   const target = ctx.cfg().discord_webhook ?? "";
   if (c.recipe) {
     items.push(["film", "Transformer en vraie vidéo", () => bake(c)]);
@@ -158,6 +162,20 @@ function clipMenu(e: MouseEvent, c: Clip, exportMode: boolean) {
     if (await trashClip(c.path)) { ctx.toast("Mis à la corbeille"); refreshAll(); }
   }, true]);
   menu(e.clientX, e.clientY, items);
+}
+
+/** Amélioration IA : l'éditeur s'ouvre sur le clip et propose de lancer l'IA. */
+async function aiFromMenu(c: Clip) {
+  ctx.openEditor(c.path);
+  for (let i = 0; i < 150; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    const b = document.querySelector<HTMLButtonElement>("#ed-ai");
+    if (b && _ed()?.info && !b.disabled) {
+      if (b.style.display === "none") { ctx.toast("Ce clip est déjà en très haute définition"); return; }
+      b.click();
+      return;
+    }
+  }
 }
 
 /** Montage → vraie vidéo (prend alors de la place). */

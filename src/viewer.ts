@@ -41,6 +41,11 @@ let range: { a: number; b: number } | null = null;
 let vols: number[] = [];
 let fxs: any = null;
 let fxRaf = 0;
+// version IA : l'original joue dessous, la barre montre l'un ou l'autre
+let cmp: HTMLVideoElement;
+let aiOff = 0;
+let cmpRaf = 0;
+const cmpOn = () => !!cur?.ai_src && $("#wt-player").classList.contains("cmp");
 const t0 = () => range?.a ?? 0;
 const tlen = () => (range ? range.b - range.a : video.duration || cur?.duration || 1);
 
@@ -50,7 +55,9 @@ export function watchPageHtml() {
     <div class="wt">
       <div class="wt-main">
         <div class="wt-player" id="wt-player">
-          <div class="wt-stage" id="wt-stage"><video id="wt-video" preload="auto" playsinline></video><div class="wt-ov" id="wt-ov"></div></div>
+          <div class="wt-stage" id="wt-stage"><video id="wt-video" preload="auto" playsinline></video><video id="wt-cmp" class="wt-cmp" preload="auto" muted playsinline></video><div class="wt-ov" id="wt-ov"></div>
+            <div class="wt-split" id="wt-split"><span class="wt-split-tag l">Avant</span><span class="wt-split-tag r">${icon("starfill", 11)} <span>Amélioration IA</span></span>
+              <div class="wt-split-line"></div><div class="wt-split-hit" id="wt-split-hit"></div><div class="wt-split-knob" id="wt-split-knob">${icon("chev", 14)}${icon("chev", 14)}</div></div></div>
           <div class="wt-big" id="wt-big">${icon("play", 34)}</div>
           <div class="wt-ctrl">
             <div class="wt-seek" id="wt-seek"><div class="wt-buf" id="wt-buf"></div><div class="wt-fill" id="wt-fill"></div><div class="wt-knob" id="wt-knob"></div><div class="wt-hover" id="wt-hover"></div></div>
@@ -63,6 +70,7 @@ export function watchPageHtml() {
               <span class="wt-time" id="wt-time">0:00.0 / 0:00.0</span>
               <span class="grow"></span>
               <span class="wt-audio" id="wt-audio"></span>
+              <button class="wt-b" id="wt-cmpb" style="display:none" title="Comparer avant / après (C)">${icon("layers", 18)}</button>
               <button class="wt-b wt-speed" id="wt-speed" title="Vitesse (ralenti pour bien voir)">1×</button>
               <button class="wt-b" id="wt-fs" title="Plein écran (F)">${icon("expand", 18)}</button>
             </div>
@@ -142,6 +150,18 @@ function load(c: Clip, delay = 0) {
   $("#wt-ov").innerHTML = (fxs?.blur ?? []).map(() => `<div class="wt-blur"></div>`).join("");
   $("#wt-stage").style.transform = "";
   video.src = convertFileSrc(c.recipe && c.src ? c.src : c.path) + (range ? `#t=${range.a}` : "");
+  aiOff = c.ai_t || 0;
+  const pl = $("#wt-player");
+  if (c.ai_src) {
+    cmp.src = convertFileSrc(c.ai_src) + `#t=${aiOff}`;
+    pl.classList.add("cmp");
+    pl.style.setProperty("--split", "50%");
+  } else {
+    cmp.removeAttribute("src");
+    cmp.load();
+    pl.classList.remove("cmp");
+  }
+  $("#wt-cmpb").style.display = c.ai_src ? "" : "none";
   applyVolume();   // garde le volume choisi d'un clip à l'autre
   speed = 1;
   video.playbackRate = 1;
@@ -288,16 +308,67 @@ function fxLoop() {
 }
 
 /** Quitte le lecteur (changement d'onglet ou fermeture). */
+/** Garde l'original (dessous) à la même image que la version IA. */
+function syncCmp(force = false) {
+  if (!cmpOn()) return;
+  const want = video.currentTime + aiOff;
+  if (force || Math.abs(cmp.currentTime - want) > (video.paused ? 0.005 : 0.1)) cmp.currentTime = want;
+  if (cmp.playbackRate !== video.playbackRate) cmp.playbackRate = video.playbackRate;
+  if (video.paused && !cmp.paused) cmp.pause();
+  else if (!video.paused && cmp.paused) cmp.play().catch(() => {});
+}
+
 export function stopViewer() {
   if (full) toggleFull();
   loadId++;            // annule une lecture ou un son encore en attente
   video?.pause();
+  cmp?.pause();
   stopMix();
 }
 
 export function initViewer(c: Ctx) {
   ctx = c;
   video = $<HTMLVideoElement>("#wt-video");
+  cmp = $<HTMLVideoElement>("#wt-cmp");
+  // barre avant / après : glisser la poignée (ou la ligne) sur la vidéo
+  const pl = $("#wt-player");
+  const dragSplit = (e: PointerEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const el = e.currentTarget as HTMLElement;
+    el.setPointerCapture(e.pointerId);
+    const move = (ev: PointerEvent) => {
+      const r = $("#wt-stage").getBoundingClientRect();
+      const x = Math.max(0, Math.min(100, ((ev.clientX - r.left) / r.width) * 100));
+      pl.style.setProperty("--split", `${x}%`);
+    };
+    move(e);
+    el.onpointermove = move;
+    el.onpointerup = () => { el.onpointermove = null; el.onpointerup = null; };
+  };
+  for (const id of ["#wt-split-knob", "#wt-split-hit"]) {
+    $(id).addEventListener("pointerdown", dragSplit);
+    $(id).addEventListener("click", (e) => e.stopPropagation());
+  }
+  const toggleCmp = () => {
+    if (!cur?.ai_src) return;
+    pl.classList.toggle("cmp");
+    if (cmpOn()) syncCmp(true); else cmp.pause();
+  };
+  $("#wt-cmpb").onclick = toggleCmp;
+  document.addEventListener("keydown", (e) => {
+    if ((e.key === "c" || e.key === "C") && viewerOpen() && !(e.target instanceof HTMLInputElement) && !e.ctrlKey) toggleCmp();
+  });
+  const loop = () => {
+    cancelAnimationFrame(cmpRaf);
+    const step = () => { syncCmp(); if (!video.paused) cmpRaf = requestAnimationFrame(step); };
+    step();
+  };
+  video.addEventListener("play", loop);
+  video.addEventListener("pause", () => syncCmp(true));
+  video.addEventListener("seeked", () => syncCmp(true));
+  video.addEventListener("ratechange", () => syncCmp());
+  cmp.addEventListener("loadeddata", () => syncCmp(true));
   const seek = $("#wt-seek");
   const sync = () => {
     const d = tlen();

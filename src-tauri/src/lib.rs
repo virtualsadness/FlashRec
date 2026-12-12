@@ -296,6 +296,20 @@ fn clip_dependents(core: State<Core>, path: String) -> Vec<String> {
     library::dependents(std::path::Path::new(&path), &core.cfg.clips_dir()).iter().map(|p| p.to_string_lossy().to_string()).collect()
 }
 
+/// Amélioration IA (Real-ESRGAN) de la sélection : nouvelle vidéo à côté de l'original.
+#[tauri::command(async)]
+fn ai_enhance(app: AppHandle, core: State<Core>, path: String, t_in: f64, t_out: f64, volumes: Vec<f64>) -> Result<String, String> {
+    let job = start_job(&core)?;
+    let p = std::path::Path::new(&path);
+    let r = app
+        .path()
+        .resource_dir()
+        .map_err(|e| e.to_string())
+        .and_then(|res| editor::media_info(p).and_then(|info| editor::ai_enhance(&app, &job, p, &info, t_in, t_out, &volumes, &res.join("realesrgan"), &core.cfg.clips_dir())));
+    *core.job.lock().unwrap() = None;
+    r
+}
+
 /// Transforme un montage en vraie vidéo.
 #[tauri::command(async)]
 fn bake_recipe(app: AppHandle, core: State<Core>, path: String) -> Result<String, String> {
@@ -926,7 +940,7 @@ pub fn run() {
             get_config, set_config, rec_status, toggle_pause, save_clip, take_screenshot, hotkeys_suspend,
             hotkeys_resume, buffered_seconds, clips_dir, open_captures, list_clips, list_folders, clip_thumb,
             create_folder, rename_folder, delete_folder, copy_to_folder, rename_clip, delete_clip, copy_clip,
-            capture_sources, set_autostart, rec_sources, editor_open, editor_frames, export_plan, av1_supported, pc_analysis, read_recipe, save_recipe, clip_dependents, bake_recipe, replace_with_effects, export_clip, save_edit,
+            capture_sources, set_autostart, rec_sources, editor_open, editor_frames, export_plan, av1_supported, pc_analysis, read_recipe, save_recipe, clip_dependents, bake_recipe, ai_enhance, replace_with_effects, export_clip, save_edit,
             cancel_job, selftest_mode, selftest_log, discord_account, discord_login, discord_logout, presence_info, app_version, import_background, list_backgrounds, delete_background, selftest_mode_arg, captures_dir, list_captures, copy_capture, delete_capture, watch_audio,
             make_montage, set_favorite, send_webhook, open_discord_channel
         ])

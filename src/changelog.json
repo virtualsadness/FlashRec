@@ -1,5 +1,16 @@
 [
   {
+    "version": "2.2.4",
+    "date": "2026-12-12",
+    "title": "Amélioration IA en 4K, avec comparaison avant / après",
+    "items": [
+      "« Amélioration IA (4K) » : l'IA redessine chaque image du clip, texte, pseudos et détails deviennent plus nets",
+      "Une barre à glisser sur la vidéo compare l'original et la version améliorée, image par image",
+      "L'ancien agrandissement 4K, qui ne changeait rien, est retiré",
+      "Correction : les favoris et les liens des montages ne peuvent plus être effacés"
+    ]
+  },
+  {
     "version": "2.2.3",
     "date": "2026-12-12",
     "title": "Montages sans copie : fini les vidéos en double",

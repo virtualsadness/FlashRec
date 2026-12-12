@@ -592,6 +592,214 @@ fn encode_parts(app: &AppHandle, job: &Job, parts: &[Part], (w, h, fps): (u32, u
     Ok(((enc.w, enc.h, enc.fps), out, lens))
 }
 
+/// Image BMP 24 bits (lue par Real-ESRGAN) depuis des pixels BGRA. `stride` : octets par ligne de la source.
+fn write_bmp(path: &Path, bgra: &[u8], stride: usize, w: u32, h: u32) -> Result<(), String> {
+    let row = (w as usize * 3).div_ceil(4) * 4;
+    let size = 54 + row * h as usize;
+    let mut b = Vec::with_capacity(size);
+    b.extend_from_slice(b"BM");
+    b.extend_from_slice(&(size as u32).to_le_bytes());
+    b.extend_from_slice(&[0; 4]);
+    b.extend_from_slice(&54u32.to_le_bytes());
+    b.extend_from_slice(&40u32.to_le_bytes());
+    b.extend_from_slice(&(w as i32).to_le_bytes());
+    b.extend_from_slice(&(h as i32).to_le_bytes()); // de bas en haut
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&24u16.to_le_bytes());
+    b.extend_from_slice(&[0; 24]);
+    for y in (0..h as usize).rev() {
+        let line = &bgra[y * stride..y * stride + w as usize * 4];
+        for px in line.chunks_exact(4) {
+            b.extend_from_slice(&px[..3]);
+        }
+        b.resize(b.len() + row - w as usize * 3, 0);
+    }
+    std::fs::write(path, b).map_err(|e| format!("image temporaire : {e}"))
+}
+
+/// Lance Real-ESRGAN sur un paquet d'images. `tick(n)` : nombre d'images déjà faites dans le paquet.
+fn run_esrgan(exe: &Path, din: &Path, dout: &Path, log: &Path, job: &Job, n: usize, tick: &mut dyn FnMut(usize)) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // chemins « \\?\C:\… » : Real-ESRGAN ne les reconnaît pas comme absolus
+    let plain = |p: &Path| PathBuf::from(p.to_string_lossy().strip_prefix(r"\\?\").map(String::from).unwrap_or_else(|| p.to_string_lossy().to_string()));
+    let (exe, din, dout) = (&plain(exe), &plain(din), &plain(dout));
+    let models = exe.parent().unwrap().join("models");
+    let err = std::fs::File::create(log).map_err(|e| e.to_string())?;
+    let mut child = std::process::Command::new(exe)
+        .args(["-i"]).arg(din).args(["-o"]).arg(dout)
+        .args(["-n", "realesr-animevideov3-x2", "-s", "2", "-f", "png", "-m"]).arg(&models)
+        .stdout(std::process::Stdio::null())
+        .stderr(err)
+        .creation_flags(0x0800_0000) // pas de fenêtre
+        .spawn()
+        .map_err(|e| format!("amélioration IA : {e}"))?;
+    let count = || std::fs::read_dir(dout).map(|d| d.flatten().filter(|f| f.path().extension().is_some_and(|x| x == "png")).count()).unwrap_or(0);
+    loop {
+        if job.cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("annulé".into());
+        }
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            let got = count();
+            if st.success() && got >= n {
+                tick(got);
+                return Ok(());
+            }
+            let msg = std::fs::read_to_string(log).unwrap_or_default();
+            let last = msg.lines().rev().find(|l| !l.trim().is_empty() && !l.trim_end().ends_with('%')).unwrap_or("").trim().to_string();
+            return Err(format!("L'amélioration IA n'a pas pu tourner sur ta carte graphique (pilote Vulkan à jour ?). {last}"));
+        }
+        tick(count());
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+#[derive(Serialize, Clone)]
+struct Eta {
+    secs: u32,
+}
+
+/// Amélioration IA (Real-ESRGAN, modèle vidéo rapide) : chaque image est agrandie ×2 par l'IA, puis réencodée
+/// (jusqu'à 3840 × 2160). Le résultat rejoint la bibliothèque à côté de l'original, relié à lui pour la comparaison.
+#[allow(clippy::too_many_arguments)]
+pub fn ai_enhance(app: &AppHandle, job: &Job, src: &Path, info: &MediaInfo, t_in: f64, t_out: f64, volumes: &[f64], tool: &Path, root: &Path) -> Result<String, String> {
+    com();
+    let exe = tool.join("realesrgan-ncnn-vulkan.exe");
+    if !exe.exists() {
+        return Err("Le module d'amélioration IA est introuvable : réinstalle FlashRec.".into());
+    }
+    let (t_in, t_out) = (t_in.max(0.0), t_out.min(info.duration.max(t_in)));
+    if t_out - t_in < 0.3 {
+        return Err("Sélection vide".into());
+    }
+    if info.height > 1440 {
+        return Err("Ce clip est déjà en très haute définition : l'amélioration IA sert aux clips jusqu'à 1440p.".into());
+    }
+    let e = |x: windows::core::Error| x.to_string();
+    let work = temp_dir().join(format!("ia-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    let (din, dout) = (work.join("in"), work.join("out"));
+    std::fs::create_dir_all(&din).and_then(|_| std::fs::create_dir_all(&dout)).map_err(|x| x.to_string())?;
+    struct Clean(PathBuf);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _clean = Clean(work.clone());
+
+    progress(app, 0.0, "Préparation du son…");
+    let audio = match mixed_audio(src, volumes, info.tracks.len(), t_in, t_out)? {
+        Some(pcm) => {
+            let kb = aenc::kbps(192);
+            vec![mp4::Audio { title: "Son".into(), frames: aenc::encode_at(&pcm, kb).map_err(|e| format!("son : {e}"))?, kbps: kb }]
+        }
+        None => Vec::new(),
+    };
+
+    let r = Reader::open(src, true).map_err(|x| format!("lecture du clip : {x}"))?;
+    let st = r.video.ok_or("Pas de vidéo dans ce fichier")?;
+    r.only(st).map_err(e)?;
+    r.want_rgb(st).map_err(|x| format!("décodage vidéo impossible (format non pris en charge par Windows) : {x}"))?;
+    let size = r.frame_size(st).map_err(e)?;
+    let shown = (size.0.min(info.width.max(2)), size.1.min(info.height.max(2)));
+    let (w2, h2) = (shown.0 * 2, shown.1 * 2);
+    let k = (3840.0 / w2 as f64).min(2160.0 / h2 as f64).min(1.0);
+    let (ow, oh) = (((w2 as f64 * k) as u32) & !1, ((h2 as f64 * k) as u32) & !1);
+    let fps = info.fps.max(1.0);
+    let gpu = Gpu::new().map_err(e)?;
+    let mut enc = VideoEnc::new_codec(&gpu, ow, oh, fps.round() as u32, "high", Some(bits_for_cq(ow, oh, fps, 16)), 0, false).map_err(|x| format!("encodeur : {x}"))?;
+    enc.wait = true;
+    enc.for_source(w2, h2).map_err(e)?;
+    let tex = gpu.texture(w2, h2, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, false).map_err(e)?;
+    if t_in > 0.0 {
+        r.seek(t_in).map_err(e)?;
+    }
+    let half = 0.5 / fps;
+    let total = ((t_out - t_in) * fps).max(1.0);
+    let start = now();
+    let clock = std::time::Instant::now();
+    let (mut out, mut last_slot, mut done, mut idx, mut ended) = (Vec::new(), -1i64, 0usize, 0u64, false);
+    let mut batch: Vec<(String, i64, i64)> = Vec::new();
+    let log = work.join("ia.log");
+    progress(app, 1.0, "Amélioration IA…");
+    while !ended {
+        // 1. un paquet d'images de la vidéo
+        while batch.len() < 24 {
+            if job.cancelled() {
+                return Err("annulé".into());
+            }
+            let Some(f) = r.next_frame(st, size).map_err(e)? else {
+                ended = true;
+                break;
+            };
+            if f.t < t_in - half {
+                continue;
+            }
+            if f.t >= t_out - half {
+                ended = true;
+                break;
+            }
+            let slot = ((f.t - t_in).max(0.0) * fps).round() as i64;
+            if slot <= last_slot {
+                continue;
+            }
+            let first = (last_slot + 1).max(slot - 16);
+            last_slot = slot;
+            idx += 1;
+            let name = format!("{idx:07}");
+            write_bmp(&din.join(format!("{name}.bmp")), &f.bgra, f.w as usize * 4, shown.0, shown.1)?;
+            batch.push((name, first, slot));
+        }
+        if batch.is_empty() {
+            break;
+        }
+        // 2. l'IA agrandit le paquet
+        let base = done;
+        run_esrgan(&exe, &din, &dout, &log, job, batch.len(), &mut |n| {
+            let d = (base + n) as f64;
+            progress(app, 1.0 + 96.0 * (d / total).min(1.0), "Amélioration IA…");
+            if d >= 4.0 {
+                let left = clock.elapsed().as_secs_f64() / d * (total - d).max(0.0);
+                let _ = app.emit("job-eta", Eta { secs: left.round() as u32 });
+            }
+        })?;
+        // 3. encodage des images agrandies
+        for (name, first, slot) in batch.drain(..) {
+            let p = dout.join(format!("{name}.png"));
+            let (px, w, h) = crate::native::image::load_bgra(&p).map_err(|x| format!("image IA : {x}"))?;
+            if (w, h) != (w2, h2) {
+                return Err(format!("image IA de taille inattendue ({w} × {h})"));
+            }
+            unsafe {
+                gpu.ctx.UpdateSubresource(&tex, 0, None, px.as_ptr() as _, w * 4, 0);
+            }
+            for sl in first..=slot {
+                enc.encode(&tex, w2, h2, start + sl as f64 / fps, &mut out).map_err(|x| format!("encodage : {x}"))?;
+            }
+            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(din.join(format!("{name}.bmp")));
+            done += 1;
+        }
+    }
+    enc.finish(&mut out).map_err(|x| format!("encodage : {x}"))?;
+    for p in out.iter_mut() {
+        p.t -= start;
+    }
+    if out.is_empty() {
+        return Err("Aucune image encodée".into());
+    }
+    progress(app, 98.0, "Enregistrement…");
+    let stem = src.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let dst = unique(src.with_file_name(format!("{stem} (IA).mp4")));
+    write_mp4(&dst, (enc.w, enc.h, enc.fps), &out, (&[], &[]), &audio)?;
+    clip_index_set(&dst, t_out - t_in, &["Son".to_string()]);
+    library::link_ai(&dst, src, t_in, root);
+    progress(app, 100.0, "Terminé");
+    Ok(dst.to_string_lossy().to_string())
+}
+
 /// Son au rythme de la vidéo exportée : le passage ralenti est étiré (le son devient plus grave, effet ralenti).
 fn retime(pcm: Vec<i16>, map: &TimeMap, dur: f64) -> Vec<i16> {
     if (map.k - 1.0).abs() < 1e-6 {

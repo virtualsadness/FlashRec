@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "FlashRec",
-  "version": "2.2.3",
+  "version": "2.2.4",
   "identifier": "com.flashrec.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -51,6 +51,10 @@
       "icons/icon.ico"
     ],
     "createUpdaterArtifacts": true,
+    "resources": {
+      "resources/realesrgan/*": "realesrgan/",
+      "resources/realesrgan/models/*": "realesrgan/models/"
+    },
     "publisher": "FlashRec",
     "shortDescription": "Enregistreur de replays : F9 sauvegarde les dernières secondes",
     "windows": {

@@ -633,6 +633,15 @@ window.addEventListener("DOMContentLoaded", async () => {
     toast, cfg: () => cfg, setCfg,
     onClose: () => { go("clips"); refreshAll(); },
     onChanged: () => { refreshAll(); refreshExports(); },
+    openClip: async (p) => {
+      const root = await invoke<string>("clips_dir");
+      const dir = p.slice(0, p.lastIndexOf("\\"));
+      const folder = dir.toLowerCase() === root.toLowerCase() ? null : dir.slice(root.length + 1);
+      const c = (await invoke<any[]>("list_clips", { folder })).find((x) => x.path === p);
+      if (!c) return;
+      await closeEditor();
+      await openViewer(c, [c]);
+    },
   });
   $("#btn-min").innerHTML = icon("minus", 16);
   $("#btn-close").innerHTML = icon("close", 15);
@@ -807,6 +816,44 @@ async function selftest() {
       go("settings");
       await new Promise((r) => setTimeout(r, 300));
       document.querySelector("#autoclean")?.scrollIntoView({ block: "center" });
+      return;
+    }
+    if (arg === "ai" || arg === "aiview") {
+      // amélioration IA du clip cod.mp4, puis lecteur avec la barre avant / après
+      const log = (m: string) => invoke("selftest_log", { msg: m }).catch(() => {});
+      const root = await invoke<string>("clips_dir");
+      let out = root + "\\cod (IA).mp4";
+      if (arg === "ai") {
+        const t = performance.now();
+        try { out = await invoke<string>("ai_enhance", { path: root + "\\cod.mp4", tIn: 33, tOut: 38, volumes: [1, 1, 1] }); }
+        catch (err) { await log(`ERREUR ${err}`); return; }
+        await log(`IA : ${out} en ${((performance.now() - t) / 1000).toFixed(1)} s`);
+      }
+      const c = (await invoke<any[]>("list_clips", { folder: null })).find((x) => x.path === out);
+      await log(`galerie : ai_src=${c?.ai_src} ai_t=${c?.ai_t} durée=${c?.duration}`);
+      await openViewer(c, [c]);
+      await new Promise((r) => setTimeout(r, 1500));
+      const v = document.querySelector<HTMLVideoElement>("#wt-video")!, k = document.querySelector<HTMLVideoElement>("#wt-cmp")!;
+      v.pause(); v.currentTime = 2.5;
+      await new Promise((r) => setTimeout(r, 1200));
+      if (arg === "aiview") {
+        const knob = document.querySelector<HTMLElement>("#wt-split-knob")!, st = document.querySelector("#wt-stage")!.getBoundingClientRect(), kr = knob.getBoundingClientRect();
+        const ev = (t: string, x: number) => new PointerEvent(t, { bubbles: true, pointerId: 1, clientX: x, clientY: kr.top + 20 });
+        knob.dispatchEvent(ev("pointerdown", kr.left + 22));
+        knob.dispatchEvent(ev("pointermove", st.left + st.width * 0.3));
+        knob.dispatchEvent(ev("pointerup", st.left + st.width * 0.3));
+        await log(`glisser : barre à ${getComputedStyle(document.querySelector("#wt-player")!).getPropertyValue("--split")} lecture en pause=${v.paused}`);
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      await log(`lecteur : ia=${v.currentTime.toFixed(3)} original=${k.currentTime.toFixed(3)} ${v.videoWidth}x${v.videoHeight} / ${k.videoWidth}x${k.videoHeight} barre=${document.querySelector("#wt-player")!.classList.contains("cmp")}`);
+      return;
+    }
+    if (arg === "aied") {
+      const root = await invoke<string>("clips_dir");
+      openEditor(root + "\\cod.mp4"); go("editor");
+      const edOf = (await import("./editor"))._ed;
+      for (let i = 0; i < 100 && !(edOf()?.info); i++) await new Promise((r) => setTimeout(r, 100));
+      const e = edOf(); e.tin = 33; e.tout = 38; e.commit?.(); e.updatePlan?.();
       return;
     }
     if (arg === "recipelib") {

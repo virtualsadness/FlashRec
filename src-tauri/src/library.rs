@@ -119,6 +119,9 @@ pub struct ClipInfo {
     /// montage sans copie : sa recette, et le chemin de l'original lu
     pub recipe: Option<Recipe>,
     pub src: String,
+    /// version améliorée par l'IA : l'original (s'il existe encore) et l'heure de l'original où elle commence
+    pub ai_src: String,
+    pub ai_t: f64,
 }
 
 #[derive(Serialize)]
@@ -141,6 +144,24 @@ pub fn index() -> Map<String, Value> {
 
 fn save_index(m: &Map<String, Value>) {
     let _ = crate::config::write_safe(&index_file(), serde_json::to_string(m).unwrap_or_default().as_bytes());
+}
+
+/// Lit, change et réécrit clips.json, une écriture à la fois (les miniatures se font en parallèle).
+/// Si le fichier existe mais ne se lit pas (en cours d'écriture), on n'écrit rien : sinon l'index repartirait de zéro
+/// et les favoris, montages et liens IA seraient perdus.
+pub fn update_index(f: impl FnOnce(&mut Map<String, Value>)) {
+    let _g = crate::recorder::INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = index_file();
+    let mut idx = if file.exists() || file.with_extension("json.bak").exists() {
+        match crate::config::read_json::<Map<String, Value>>(&file) {
+            Some(m) => m,
+            None => return,
+        }
+    } else {
+        Map::new()
+    };
+    f(&mut idx);
+    save_index(&idx);
 }
 
 /// Clé d'un clip : « nom.mp4 » à la racine, « Dossier/nom.mp4 » dans un dossier.
@@ -195,8 +216,18 @@ fn info_for(p: &Path, root: &Path, idx: &Map<String, Value>) -> Option<ClipInfo>
             fav,
             src: src.to_string_lossy().into(),
             recipe: Some(r),
+            ai_src: String::new(),
+            ai_t: 0.0,
         });
     }
+    let ai_src = e
+        .and_then(|v| v.get("ai_of"))
+        .and_then(|v| v.as_str())
+        .map(|k| root.join(k.replace('/', "\\")))
+        .filter(|s| s.exists())
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let ai_t = e.and_then(|v| v.get("ai_t")).and_then(|v| v.as_f64()).unwrap_or(0.0);
     Some(ClipInfo {
         path: p.to_string_lossy().into(),
         name: p.file_stem()?.to_string_lossy().into(),
@@ -209,7 +240,19 @@ fn info_for(p: &Path, root: &Path, idx: &Map<String, Value>) -> Option<ClipInfo>
         fav,
         recipe: None,
         src: String::new(),
+        ai_src,
+        ai_t,
     })
+}
+
+/// Relie une version améliorée par l'IA à son original (comparaison avant / après), avec les applis de l'original.
+pub fn link_ai(dst: &Path, src: &Path, t: f64, root: &Path) {
+    let apps = index().get(&src.file_name().unwrap_or_default().to_string_lossy().to_string()).and_then(|v| v.get("apps").cloned());
+    set_meta(dst, "ai_of", rel_key(src, root).into());
+    set_meta(dst, "ai_t", t.into());
+    if let Some(a) = apps {
+        set_meta(dst, "apps", a);
+    }
 }
 
 pub fn list_clips(root: &Path, folder: Option<&str>) -> Vec<ClipInfo> {
@@ -262,15 +305,15 @@ pub fn ensure_thumb(p: &Path, root: &Path) -> (String, f64) {
         return (if th.exists() { th.to_string_lossy().into() } else { String::new() }, dur);
     }
     let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-    let mut idx = index();
-    let mut dur = idx.get(&name).and_then(|v| v.get("duration")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let mut dur = index().get(&name).and_then(|v| v.get("duration")).and_then(|v| v.as_f64()).unwrap_or(0.0);
     if dur <= 0.0 {
         dur = crate::native::reader::probe(p).map(|i| i.duration).unwrap_or(0.0);
-        let e = idx.entry(name).or_insert_with(|| serde_json::json!({ "apps": [], "tracks": [] }));
-        if let Some(o) = e.as_object_mut() {
-            o.insert("duration".into(), dur.into());
-        }
-        save_index(&idx);
+        update_index(|idx| {
+            let e = idx.entry(name).or_insert_with(|| serde_json::json!({ "apps": [], "tracks": [] }));
+            if let Some(o) = e.as_object_mut() {
+                o.insert("duration".into(), dur.into());
+            }
+        });
     }
     if !th.exists() {
         crate::editor::thumbnail(p, &th, (dur / 2.0).min(1.0));
@@ -280,13 +323,12 @@ pub fn ensure_thumb(p: &Path, root: &Path) -> (String, f64) {
 
 /// Change une info d'un clip dans clips.json (favori).
 fn set_meta(p: &Path, key: &str, value: Value) {
-    let _g = crate::recorder::INDEX_LOCK.lock().unwrap();
-    let mut idx = index();
-    let e = idx.entry(p.file_name().unwrap_or_default().to_string_lossy().to_string()).or_insert_with(|| serde_json::json!({ "apps": [], "tracks": [] }));
-    if let Some(o) = e.as_object_mut() {
-        o.insert(key.into(), value);
-    }
-    save_index(&idx);
+    update_index(|idx| {
+        let e = idx.entry(p.file_name().unwrap_or_default().to_string_lossy().to_string()).or_insert_with(|| serde_json::json!({ "apps": [], "tracks": [] }));
+        if let Some(o) = e.as_object_mut() {
+            o.insert(key.into(), value);
+        }
+    });
 }
 
 pub fn set_fav(p: &Path, on: bool) {
@@ -355,11 +397,18 @@ pub fn rename_clip(p: &Path, root: &Path, new_name: &str) -> Result<String, Stri
         }
     }
     let _ = std::fs::rename(old_th, thumb_file(&dst, root));
-    let mut idx = index();
-    if let Some(v) = idx.remove(&p.file_name().unwrap().to_string_lossy().to_string()) {
-        idx.insert(dst.file_name().unwrap().to_string_lossy().into(), v);
-        save_index(&idx);
-    }
+    let old_key = rel_key(p, root);
+    update_index(|idx| {
+        if let Some(v) = idx.remove(&p.file_name().unwrap().to_string_lossy().to_string()) {
+            idx.insert(dst.file_name().unwrap().to_string_lossy().into(), v);
+        }
+        // les versions IA suivent aussi l'original renommé
+        for v in idx.values_mut() {
+            if v.get("ai_of").and_then(|x| x.as_str()) == Some(old_key.as_str()) {
+                v["ai_of"] = key.clone().into();
+            }
+        }
+    });
     Ok(dst.to_string_lossy().into())
 }
 
@@ -380,10 +429,10 @@ pub fn copy_into(p: &Path, root: &Path, folder: &str) -> Result<String, String> 
         std::fs::copy(p, &dst).map_err(|e| e.to_string())?;
     }
     let _ = std::fs::copy(thumb_file(p, root), thumb_file(&dst, root));
-    let mut idx = index();
-    if let Some(v) = idx.get(&p.file_name().unwrap().to_string_lossy().to_string()).cloned() {
-        idx.insert(dst.file_name().unwrap().to_string_lossy().into(), v);
-        save_index(&idx);
-    }
+    update_index(|idx| {
+        if let Some(v) = idx.get(&p.file_name().unwrap().to_string_lossy().to_string()).cloned() {
+            idx.insert(dst.file_name().unwrap().to_string_lossy().into(), v);
+        }
+    });
     Ok(dst.to_string_lossy().into())
 }

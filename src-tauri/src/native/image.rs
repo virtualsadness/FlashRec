@@ -44,3 +44,20 @@ pub fn save(path: &Path, bgra: &[u8], w: u32, h: u32, width: Option<u32>) -> Res
         Ok(())
     }
 }
+
+/// Lit une image (PNG…) en pixels BGRA serrés : (pixels, largeur, hauteur).
+pub fn load_bgra(path: &Path) -> Result<(Vec<u8>, u32, u32)> {
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let p = HSTRING::from(path.as_os_str());
+        let dec = f.CreateDecoderFromFilename(PCWSTR(p.as_ptr()), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        let frame = dec.GetFrame(0)?;
+        let conv = f.CreateFormatConverter()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        conv.GetSize(&mut w, &mut h)?;
+        let mut px = vec![0u8; w as usize * h as usize * 4];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
+        Ok((px, w, h))
+    }
+}

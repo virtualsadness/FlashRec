@@ -1210,3 +1210,22 @@ body.picking #pickbar { display: flex; }
 .wt-stage { position: absolute; inset: 0; }
 .wt-ov { position: absolute; inset: 0; pointer-events: none; }
 .wt-blur { position: absolute; backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); background: rgba(0, 0, 0, .12); border-radius: 4px; }
+
+/* ---- amélioration IA : barre avant / après ---- */
+.big.ai b { display: inline-flex; align-items: center; gap: 6px; color: var(--accent); }
+.ai-badge { background: linear-gradient(135deg, #ffb020, #ff6a3d); }
+.wt-cmp { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; display: none;
+  clip-path: inset(0 calc(100% - var(--split, 50%)) 0 0); }
+.wt-split { position: absolute; inset: 0; pointer-events: none; display: none; }
+.wt-player.cmp .wt-cmp, .wt-player.cmp .wt-split { display: block; }
+.wt-split-line { position: absolute; top: 0; bottom: 0; left: var(--split, 50%); width: 2px; margin-left: -1px; background: #fff; box-shadow: 0 0 10px rgba(0, 0, 0, .7); }
+.wt-split-hit { position: absolute; top: 0; bottom: 70px; left: var(--split, 50%); width: 30px; margin-left: -15px; cursor: ew-resize; pointer-events: auto; }
+.wt-split-knob { position: absolute; top: 28%; z-index: 3; left: var(--split, 50%); width: 44px; height: 44px; margin: -22px 0 0 -22px; border-radius: 50%;
+  background: #fff; color: #111; display: flex; align-items: center; justify-content: center; cursor: ew-resize; pointer-events: auto;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, .55); }
+.wt-split-knob svg:first-child { transform: scaleX(-1); margin-right: -4px; }
+.wt-split-tag { position: absolute; top: 12px; padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 700; color: #fff;
+  background: rgba(0, 0, 0, .6); display: inline-flex; align-items: center; gap: 5px; }
+.wt-split-tag.l { left: 12px; }
+.wt-split-tag.r { right: 12px; background: linear-gradient(135deg, #ffb020, #ff6a3d); }
+#wt-cmpb.on, .wt-player.cmp #wt-cmpb { color: var(--accent); }
