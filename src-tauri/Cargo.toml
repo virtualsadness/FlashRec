@@ -1,6 +1,6 @@
 [package]
 name = "flashrec"
-version = "2.2.6"
+version = "2.2.7"
 description = "FlashRec : enregistreur replay pour Windows"
 authors = ["FlashRec"]
 edition = "2024"
@@ -51,6 +51,7 @@ features = [
   "Win32_System_Ole",
   "Win32_UI_Shell",
   "Win32_Security",
+  "Win32_Storage_FileSystem",
   # enregistrement 100 % Windows (sans FFmpeg)
   "Foundation",
   "Graphics",

@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { sendToChannel, dialog, _ed, isChannelLink, openChannelWith, trashClip } from "./editor";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { icon } from "./icons";
+import { tr } from "./i18n";
 import { keyLabel } from "./main";
 
 export type Clip = {
@@ -14,12 +15,14 @@ export type Clip = {
   /** version améliorée par l'IA : l'original et l'heure de l'original où elle commence */
   ai_src?: string; ai_t?: number;
 };
-type Folder = { name: string; count: number };
+type Folder = { name: string; count: number; size: number };
 
 type Ctx = {
   toast: (t: string, ms?: number) => void;
   cfg: () => Record<string, any>;
   openEditor: (path: string) => void;
+  go: (id: string) => void;
+  onGroup: () => void;
   openViewer: (c: Clip, list: Clip[], from: HTMLElement) => void;
 };
 let ctx: Ctx;
@@ -40,6 +43,7 @@ export function relTime(ts: number) {
 }
 
 let curFolder: string | null = null;
+let groups: Folder[] = [];
 let filter = "Tous";
 let clips: Clip[] = [];
 let exportList: Clip[] = [];
@@ -88,7 +92,7 @@ function card(c: Clip, exportMode = false): HTMLElement {
   el.oncontextmenu = (e) => { e.preventDefault(); clipMenu(e, c, exportMode); };
   el.ondragstart = (e) => {
     dragPath = c.path;
-    e.dataTransfer!.effectAllowed = "copy";
+    e.dataTransfer!.effectAllowed = "move";
     e.dataTransfer!.setData("text/plain", c.path);
     document.body.classList.add("dragging");
   };
@@ -144,6 +148,7 @@ function clipMenu(e: MouseEvent, c: Clip, exportMode: boolean) {
     items.push(["edit", "Éditer / envoyer", () => ctx.openEditor(c.path)]);
     items.push(["edit", "Renommer", () => renameClip(c)]);
     items.push([c.fav ? "star" : "starfill", c.fav ? "Retirer des favoris" : "Mettre en favori", () => toggleFav(c)]);
+    items.push(["folder", "Ranger dans un groupe…", () => groupMenu(e, c)]);
     items.push(["layers", "Assembler avec d'autres clips…", () => { startPicking(); togglePick(c.path); }]);
   }
   items.unshift(["discord", "Partager sur Discord (Ctrl+V)", () => shareDiscord(c)]);
@@ -276,106 +281,144 @@ function renameClip(c: Clip) {
   inp.onblur = () => finish(true);
 }
 
-// ------------------------------------------------------------------ dossiers
-function folderTile(f: Folder): HTMLElement {
-  const el = document.createElement("div");
-  el.className = "folder";
-  el.title = `${f.name} · ${f.count} clip${f.count > 1 ? "s" : ""}\nGlisse un clip ici pour l'y copier`;
-  el.innerHTML = `${icon("folder", 18)}<b>${esc(f.name)}</b><span class="small">${f.count}</span>`;
-  el.onclick = () => openFolder(f.name);
-  el.ondragover = (e) => { if (dragPath) { e.preventDefault(); el.classList.add("hot"); } };
+// ------------------------------------------------------------------ groupes (menu de gauche)
+/** Demande un nom de groupe ("" si annulé). */
+async function askName(title: string, value: string, ok: string): Promise<string> {
+  let name = value;
+  const p = dialog(title, `<input class="grp-name" maxlength="60" placeholder="Nom du groupe">`, [["cancel", "Annuler"], ["ok", ok, true]]);
+  const inp = document.querySelector<HTMLInputElement>(".grp-name")!;
+  inp.value = value;
+  inp.oninput = () => (name = inp.value);
+  inp.onkeydown = (e) => { if (e.key === "Enter") inp.closest(".modal")!.querySelector<HTMLButtonElement>(".btn.primary")!.click(); };
+  inp.focus();
+  inp.select();
+  return (await p) === "ok" ? name.trim() : "";
+}
+
+/** Nouveau groupe ; avec un clip, il y est rangé aussitôt. */
+async function newGroup(path?: string) {
+  const name = await askName("Nouveau groupe", "", "Créer");
+  if (!name) return;
+  try {
+    const made = await invoke<string>("create_folder", { name });
+    if (path) await moveTo(path, made);
+    else refreshFolders();
+  } catch (e) { ctx.toast(String(e)); }
+}
+
+/** Range un clip dans un groupe, ou le remet dans Mes clips (null). */
+async function moveTo(path: string, group: string | null) {
+  try {
+    await invoke("move_clip", { path, folder: group });
+    ctx.toast(group ? `${tr("Rangé dans") ?? "Rangé dans"} « ${group} »` : "Remis dans Mes clips");
+  } catch (e) { ctx.toast(String(e)); }
+  refreshAll();
+}
+
+function groupMenu(e: MouseEvent, c: Clip) {
+  const others = groups.filter((g) => g.name !== curFolder);
+  menu(e.clientX, e.clientY, [
+    ...(curFolder ? [["clips", "Remettre dans Mes clips", () => moveTo(c.path, null)], "-"] as any[] : []),
+    ...others.map((g) => ["folder", esc(g.name), () => moveTo(c.path, g.name)] as [string, string, () => void]),
+    ["plus", "Nouveau groupe…", () => newGroup(c.path)],
+  ]);
+}
+
+/** Un clip glissé sur cet élément va dans `group` (null = Mes clips). */
+function dropTarget(el: HTMLElement, group: string | null) {
+  el.ondragover = (e) => { if (dragPath && curFolder !== group) { e.preventDefault(); el.classList.add("hot"); } };
   el.ondragleave = () => el.classList.remove("hot");
-  el.ondrop = async (e) => {
+  el.ondrop = (e) => {
     e.preventDefault();
     el.classList.remove("hot");
-    if (!dragPath) return;
-    try {
-      await invoke("copy_to_folder", { path: dragPath, folder: f.name });
-      ctx.toast(`Copié dans « ${f.name} »`);
-      refreshFolders();
-    } catch (err) { ctx.toast(String(err)); }
+    if (dragPath && curFolder !== group) moveTo(dragPath, group);
   };
+}
+
+async function removeGroup(f: Folder) {
+  const c = f.count
+    ? await dialog("Supprimer le groupe", `<b>${esc(f.name)}</b> · ${f.count}<br><br><span>Ses clips ne sont rangés que dans ce groupe. Que veux-tu en faire ?</span>`,
+      [["cancel", "Annuler"], ["all", "Tout mettre à la corbeille"], ["keep", "Les remettre dans Mes clips", true]])
+    : "keep";
+  if (c !== "keep" && c !== "all") return;
+  const list = await invoke<Clip[]>("list_clips", { folder: f.name });
+  try {
+    // montages d'abord : un original n'est plus « utilisé » par eux ensuite
+    for (const x of [...list].sort((a, b) => Number(!!b.recipe) - Number(!!a.recipe))) {
+      if (c === "keep") await invoke("move_clip", { path: x.path, folder: null });
+      else if (!(await trashClip(x.path))) { refreshAll(); return; }
+    }
+    await invoke("delete_folder", { name: f.name });
+  } catch (e) { ctx.toast(String(e)); }
+  if (curFolder === f.name) openFolder(null);
+  else refreshAll();
+}
+
+function groupItem(f: Folder): HTMLElement {
+  const el = document.createElement("button");
+  el.className = "nav nav-group";
+  el.dataset.group = f.name;
+  el.dataset.tip = f.name;
+  el.title = "Glisse un clip ici pour le ranger · clic droit pour renommer ou supprimer";
+  el.innerHTML = `${icon("folder", 19)}<span class="g-name" data-no-tr></span><span class="g-n">${f.count}</span>`;
+  el.querySelector(".g-name")!.textContent = f.name;
+  el.onclick = () => { openFolder(f.name); ctx.go("clips"); };
+  dropTarget(el, f.name);
   el.oncontextmenu = (e) => {
     e.preventDefault();
     menu(e.clientX, e.clientY, [
-      ["folder", "Ouvrir", () => openFolder(f.name)],
-      ["edit", "Renommer", () => renameFolder(el, f)],
+      ["folder", "Ouvrir", () => el.click()],
+      ["edit", "Renommer", async () => {
+        const name = await askName("Renommer le groupe", f.name, "Renommer");
+        if (!name || name === f.name) return;
+        try {
+          const n = await invoke<string>("rename_folder", { old: f.name, new: name });
+          if (curFolder === f.name) openFolder(n); else refreshAll();
+        } catch (err) { ctx.toast(String(err)); }
+      }],
       ["folder", "Afficher dans l'explorateur", async () => openPath(await invoke<string>("clips_dir") + "\\" + f.name)],
       "-",
-      ["trash", "Mettre le dossier à la corbeille", async () => {
-        const n = f.count ? ` avec ses ${f.count} clips` : "";
-        if (!confirm(`Mettre le dossier « ${f.name} » à la corbeille${n} ?\nLes originaux dans Mes clips ne sont pas touchés.`)) return;
-        await invoke("delete_folder", { name: f.name });
-        refreshFolders();
-      }, true],
+      ["trash", "Supprimer le groupe", () => removeGroup(f), true],
     ]);
   };
   return el;
 }
 
-function renameFolder(el: HTMLElement, f: Folder) {
-  const inp = document.createElement("input");
-  inp.className = "rename";
-  inp.value = f.name;
-  el.replaceChildren(inp);
-  inp.focus();
-  inp.select();
-  let done = false;
-  const finish = async (ok: boolean) => {
-    if (done) return;
-    done = true;
-    if (ok && inp.value.trim() && inp.value.trim() !== f.name) {
-      try { await invoke("rename_folder", { old: f.name, new: inp.value }); } catch (e) { ctx.toast(String(e)); }
-    }
-    refreshFolders();
-  };
-  inp.onclick = (e) => e.stopPropagation();
-  inp.onkeydown = (e) => { if (e.key === "Enter") finish(true); if (e.key === "Escape") finish(false); e.stopPropagation(); };
-  inp.onblur = () => finish(true);
-}
-
-function newFolderTile(): HTMLElement {
-  const el = document.createElement("div");
-  el.className = "folder new";
-  el.title = "Nouveau dossier";
-  el.innerHTML = icon("plus", 16);
-  el.onclick = () => {
-    if (el.querySelector("input")) return;
-    const inp = document.createElement("input");
-    inp.placeholder = "Nom du dossier, puis Entrée";
-    el.classList.add("editing");
-    el.append(inp);
-    inp.focus();
-    let done = false;
-    const finish = async (ok: boolean) => {
-      if (done) return;
-      done = true;
-      if (ok && inp.value.trim()) {
-        try { await invoke("create_folder", { name: inp.value }); } catch (e) { ctx.toast(String(e)); }
-      }
-      refreshFolders();
-    };
-    inp.onkeydown = (e) => { if (e.key === "Enter") finish(true); if (e.key === "Escape") finish(false); e.stopPropagation(); };
-    inp.onblur = () => finish(false);
-  };
-  return el;
-}
-
 async function refreshFolders() {
-  const box = document.querySelector("#folders")!;
-  const folders = await invoke<Folder[]>("list_folders");
-  box.replaceChildren(...folders.map(folderTile), newFolderTile());
-  (box as HTMLElement).style.display = curFolder ? "none" : "";
+  groups = await invoke<Folder[]>("list_folders");
+  const list = document.querySelector("#nav-groups")!;
+  list.replaceChildren(...groups.map(groupItem));
+  if (!groups.length) {
+    const add = document.createElement("button");
+    add.className = "nav g-empty";
+    add.dataset.tip = "Nouveau groupe";
+    add.innerHTML = `${icon("plus", 19)}<span>Nouveau groupe</span>`;
+    add.onclick = () => newGroup();
+    list.append(add);
+  }
+  markGroups();
+  // place prise : Mes clips + tous les groupes
+  const root = curFolder ? await invoke<Clip[]>("list_clips", { folder: null }) : clips;
+  const n = root.length + groups.reduce((a, g) => a + g.count, 0);
+  const total = root.reduce((a, c) => a + c.size, 0) + groups.reduce((a, g) => a + g.size, 0);
+  document.querySelector("#disk")!.textContent = `${n} clip${n > 1 ? "s" : ""} · ${total >= 1e9 ? (total / 1e9).toFixed(1) + " Go" : Math.round(total / 1e6) + " Mo"}`;
 }
 
-function openFolder(name: string | null) {
+/** Entrée active du menu : le groupe ouvert, sinon Mes clips. */
+export function markGroups() {
+  const on = !!document.querySelector("#page-clips.on");
+  document.querySelector('.nav[data-page="clips"]')?.classList.toggle("on", on && !curFolder);
+  document.querySelectorAll<HTMLElement>(".nav-group").forEach((b) => b.classList.toggle("on", on && b.dataset.group === curFolder));
+}
+export const currentGroup = () => curFolder;
+
+export function openFolder(name: string | null) {
   curFolder = name;
   filter = "Tous";
   document.querySelector("#clips-title")!.textContent = name ?? "Mes clips";
-  document.querySelector("#clips-sub")!.textContent = name
-    ? "Copies rangées dans ce dossier · Échap pour revenir"
-    : "Double-clic pour couper, régler le son et envoyer · glisse un clip sur un dossier pour l'y copier";
   (document.querySelector("#btn-up") as HTMLElement).style.display = name ? "" : "none";
+  markGroups();
+  ctx.onGroup();
   refreshAll();
 }
 
@@ -403,15 +446,11 @@ export async function refreshClips() {
   const empty = document.querySelector<HTMLElement>("#clips-empty")!;
   empty.style.display = clips.length ? "none" : "";
   empty.innerHTML = curFolder
-    ? "Ce dossier est vide.<br>Retourne dans Mes clips et glisse un clip sur ce dossier."
+    ? "Ce groupe est vide.<br>Va dans Mes clips et glisse un clip sur le groupe, dans le menu de gauche."
     : `Aucun clip pour l'instant.<br>En jeu, appuie sur <b>${esc(keyLabel(ctx.cfg().hotkey))}</b> : les dernières secondes arrivent ici.`;
   buildChips();
   applyFilter();
   updatePicks();
-  if (!curFolder) {
-    const total = clips.reduce((a, c) => a + c.size, 0);
-    document.querySelector("#disk")!.textContent = `${clips.length} clip${clips.length > 1 ? "s" : ""} · ${total >= 1e9 ? (total / 1e9).toFixed(1) + " Go" : Math.round(total / 1e6) + " Mo"}`;
-  }
 }
 
 export async function refreshExports() {
@@ -422,9 +461,9 @@ export async function refreshExports() {
   document.querySelector<HTMLElement>("#exp-empty")!.style.display = list.length ? "none" : "";
 }
 
-export function refreshAll() {
-  refreshClips();
-  refreshFolders();
+export async function refreshAll() {
+  await refreshClips();
+  await refreshFolders();
 }
 
 export function clipsPageHtml() {
@@ -432,11 +471,11 @@ export function clipsPageHtml() {
     <div class="page" id="page-clips">
       <div class="head">
         <button class="iconbtn" id="btn-up" title="Revenir à Mes clips (Échap)" style="display:none">${icon("back", 18)}</button>
-        <div class="titles"><h1 id="clips-title">Mes clips</h1><div class="sub" id="clips-sub" style="display:none"></div></div>
+        <div class="titles"><h1 id="clips-title">Mes clips</h1></div>
         <div class="search">${icon("search", 16)}<input id="search" placeholder="Rechercher un clip"></div>
+        <button class="btn" id="btn-newgroup" style="margin:0">${icon("plus", 15)}<span>Nouveau groupe</span></button>
         <button class="iconbtn" id="btn-clipsdir" title="Ouvrir le dossier des clips">${icon("folder", 18)}</button>
       </div>
-      <div id="folders" class="folders"></div>
       <div id="grid" class="grid"></div>
       <div id="clips-empty" class="empty" style="display:none"></div>
       <div id="pickbar">${icon("layers", 18)}<span id="pick-n"></span>
@@ -464,7 +503,10 @@ export function initLibrary(c: Ctx) {
     if (document.querySelector<HTMLButtonElement>("#pick-go")!.disabled && picked.length >= 2) await invoke("cancel_job");
     stopPicking();
   };
-  (document.querySelector("#btn-clipsdir") as HTMLElement).onclick = async () => openPath(await invoke<string>("clips_dir"));
+  (document.querySelector("#btn-clipsdir") as HTMLElement).onclick = async () => openPath((await invoke<string>("clips_dir")) + (curFolder ? "\\" + curFolder : ""));
+  (document.querySelector("#btn-newgroup") as HTMLElement).onclick = () => newGroup();
+  (document.querySelector("#grp-add") as HTMLElement).onclick = () => newGroup();
+  dropTarget(document.querySelector('.nav[data-page="clips"]') as HTMLElement, null);
   (document.querySelector("#btn-expdir") as HTMLElement).onclick = async () => {
     const dir = (await invoke<string>("clips_dir")) + "\\Exports";
     openPath(dir).catch(() => ctx.toast("Aucun export pour l'instant."));

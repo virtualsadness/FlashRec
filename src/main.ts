@@ -6,7 +6,7 @@ import { Particles } from "./particles";
 import THEMES from "./themes.json";
 import { open as pickDir } from "@tauri-apps/plugin-dialog";
 import { menu } from "./library";
-import { clipsPageHtml, initLibrary, refreshAll, refreshExports } from "./library";
+import { clipsPageHtml, initLibrary, refreshAll, refreshExports, openFolder, markGroups, currentGroup } from "./library";
 import { initEditor, openEditor, closeEditor, editorOpen, dialog, isChannelLink } from "./editor";
 import { initAccount, settingsCardsHtml, aboutPageHtml } from "./account";
 import { capturesPageHtml, initCaptures, refreshCaptures } from "./captures";
@@ -173,6 +173,12 @@ function buildNav() {
   let group = "";
   for (const p of PAGES) {
     if (p.group !== group) {
+      if (group === "Bibliothèque") {
+        // groupes créés par l'utilisateur, entre Bibliothèque et Application
+        const g = document.createElement("div");
+        g.innerHTML = `<div class="sb-label sb-groups"><span>Groupes</span><button id="grp-add" title="Nouveau groupe">${icon("plus", 14)}</button></div><div id="nav-groups"></div>`;
+        nav.append(...g.childNodes);
+      }
       group = p.group;
       const l = document.createElement("div");
       l.className = "sb-label";
@@ -185,13 +191,14 @@ function buildNav() {
     b.dataset.tip = p.label;
     b.innerHTML = `${icon(p.icon, 19)}<span>${p.label}</span>`;
     b.onclick = () => {
+      if (p.id === "clips" && currentGroup()) openFolder(null);
       go(p.id);
     };
     nav.append(b);
   }
   // haut du menu : accueil, état de l'enregistrement, dossier des clips
   $("#sb-home").innerHTML = `${icon("home", 15)}<span>Accueil</span>`;
-  $("#sb-home").onclick = () => go("clips");
+  $("#sb-home").onclick = () => { if (currentGroup()) openFolder(null); go("clips"); };
   $(".bolt").innerHTML = icon("bolt", 20);
   // menu replié (icônes seules)
   const col = $("#sb-collapse");
@@ -222,7 +229,8 @@ let justOpened = "";
 function renderTabs() {
   const box = $("#tabs");
   box.replaceChildren(...tabs.map((id) => {
-    const [label, ic] = TAB_INFO[id] ?? [id, "clips"];
+    const [name, ic] = TAB_INFO[id] ?? [id, "clips"];
+    const label = (id === "clips" && currentGroup()) || name;
     const t = document.createElement("div");
     t.className = "tab-btn" + (id === current ? " on" : "") + (id === justOpened ? " enter" : "");
     t.dataset.tab = id;
@@ -274,6 +282,7 @@ async function go(id: string) {
     p.classList.toggle("on", on);
     if (on && changed) { p.classList.remove("page-in"); void p.offsetWidth; p.classList.add("page-in"); }   // rejoue l'entrée
   });
+  markGroups();
 }
 
 // ------------------------------------------------------------------ effet de clic (onde)
@@ -354,8 +363,6 @@ function buildPages() {
             <span>Lancer FlashRec au démarrage de Windows (discret, dans la zone de notification)</span></label>
           <label class="switch"><input type="checkbox" data-cfg="open_editor_after_save"><span class="track"></span>
             <span>Ouvrir l'éditeur après chaque sauvegarde</span></label>
-          <label class="switch"><input type="checkbox" data-cfg="sound_on_save"><span class="track"></span>
-            <span>Bip de confirmation à la sauvegarde</span></label>
           <label class="switch"><input type="checkbox" data-cfg="discord_presence"><span class="track"></span>
             <span>Afficher « Joue à FlashRec » sur mon profil Discord</span></label>
           <label class="switch"><input type="checkbox" data-cfg="stats_optin"><span class="track"></span>
@@ -364,7 +371,7 @@ function buildPages() {
         <div class="row" style="margin-top:6px"><label>Nettoyer les vieux clips</label><select id="autoclean">
           <option value="0">Jamais</option><option value="7">Après 7 jours</option><option value="14">Après 14 jours</option>
           <option value="30">Après 30 jours</option><option value="60">Après 60 jours</option></select></div>
-        <div class="small" style="margin:-4px 0 0 164px">Ils vont à la corbeille (récupérables). Jamais les favoris ni les clips rangés dans un dossier.</div>
+        <div class="small" style="margin:-4px 0 0 164px">Ils vont à la corbeille (récupérables). Jamais les favoris ni les clips rangés dans un groupe.</div>
       </div>
     </div>`;
 
@@ -620,7 +627,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   go("clips");
   setLang(cfg.lang || "fr");
   initLibrary({
-    toast, cfg: () => cfg,
+    toast, cfg: () => cfg, go, onGroup: renderTabs,
     openEditor: (p) => { openEditor(p); go("editor"); },
     openViewer: (c, list, from) => openViewer(c, list, from),
   });
@@ -887,10 +894,75 @@ async function selftest() {
       await invoke("selftest_log", { msg: `${kind} : affiché « ${document.querySelector("#fx-props .fxval")?.textContent} » | blocs : ${e.blocks().map((b: any) => b.label).join(", ")} | export : ${JSON.stringify(e.settings("hq").effects)}` });
       return;
     }
+    if (arg.startsWith("grp") || arg.startsWith("snd:")) {
+      const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      const log = (msg: string) => invoke("selftest_log", { msg });
+      const q = <T extends HTMLElement>(x: string) => document.querySelector(x) as T;
+      if (arg.startsWith("snd:")) {
+        // snd:<fichier>|<fichier>… — vrai chemin « Choisir un son », volume très bas
+        go("perso");
+        await setCfg("save_sound_volume", 1);
+        for (const f of arg.slice(4).split("|").filter(Boolean)) {
+          q("#toast").textContent = "";
+          await (window as any).__flashrecUseSound(f);
+          await wait(400);
+          await log(`${f.split("/").pop()} → « ${q("#toast").textContent} » nom=${q("#pz-snd-name").textContent}`);
+        }
+        const on = q<HTMLInputElement>("#pz-snd-on");
+        on.click(); await wait(200);
+        await log(`coupé : sound_on_save=${(await invoke<Cfg>("get_config")).sound_on_save}`);
+        on.click(); await wait(200);
+        await log(`remis : sound_on_save=${(await invoke<Cfg>("get_config")).sound_on_save}`);
+        return;
+      }
+      const names = () => [...document.querySelectorAll("#grid .clip")].map((c) => c.getAttribute("data-name") ?? c.textContent!.replace(/\s+/g, " ").trim().slice(0, 40)).join(" | ");
+      const side = () => [...document.querySelectorAll("#nav-groups .nav")].map((b) => b.textContent!.trim()).join(" | ");
+      const drag = async (card: HTMLElement, to: HTMLElement) => {
+        const dt = new DataTransfer();
+        const ev = (el: HTMLElement, t: string) => el.dispatchEvent(new DragEvent(t, { bubbles: true, cancelable: true, dataTransfer: dt }));
+        ev(card, "dragstart"); ev(to, "dragover"); ev(to, "drop"); ev(card, "dragend");
+        await wait(1200);
+      };
+      const make = async (n: string) => {
+        q("#grp-add").click(); await wait(200);
+        const i = q<HTMLInputElement>(".grp-name"); i.value = n; i.dispatchEvent(new Event("input"));
+        if (arg === "grpnew") return;
+        q(".modal .btn.primary").click(); await wait(800);
+      };
+      go("clips"); await wait(800);
+      await log(`départ : ${names()} / groupes : ${side()}`);
+      if (arg === "grpnew") { await make("Best of"); return; }
+      await make("Best of"); await make("Call of Duty");
+      await log(`créés : ${side()}`);
+      await drag(q("#grid .clip"), q('.nav-group[data-group="Call of Duty"]'));
+      await log(`glissé : « ${q("#toast").textContent} » Mes clips : ${names()} / ${side()}`);
+      if (arg === "grp1") return;
+      q('.nav-group[data-group="Call of Duty"]').click(); await wait(1000);
+      await log(`groupe ouvert : titre=${q("#clips-title").textContent} clips=${names()} actif=${[...document.querySelectorAll("#sidebar .nav.on")].map((b) => b.textContent).join(",")}`);
+      if (arg === "grp2") return;
+      if (arg === "grpmenu") {
+        const c = q("#grid .clip"), r = c.getBoundingClientRect();
+        c.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: r.left + 60, clientY: r.top + 60 })); await wait(200);
+        [...document.querySelectorAll<HTMLElement>(".ctx button")].find((b) => /Ranger/.test(b.textContent!))!.click();
+        return;
+      }
+      await drag(q("#grid .clip"), q('.nav[data-page="clips"]'));
+      await log(`remis : « ${q("#toast").textContent} » groupe : ${names()} / ${side()}`);
+      q('.nav[data-page="clips"]').click(); await wait(900);
+      await log(`Mes clips : titre=${q("#clips-title").textContent} ${names()}`);
+      await drag(q("#grid .clip"), q('.nav-group[data-group="Best of"]'));
+      const g = q('.nav-group[data-group="Best of"]');
+      g.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 300 })); await wait(200);
+      [...document.querySelectorAll<HTMLElement>(".ctx button")].find((b) => /Supprimer/.test(b.textContent!))!.click(); await wait(500);
+      if (arg === "grpdel") return;
+      q(".modal .btn.primary").click(); await wait(1500);
+      await log(`groupe supprimé, clips gardés : ${names()} / ${side()}`);
+      return;
+    }
     if (arg === "recipelib") {
       go("clips");
       await new Promise((r) => setTimeout(r, 600));
-      [...document.querySelectorAll<HTMLElement>(".folder")].find((f) => f.querySelector("b")?.textContent === "edit")?.click();
+      [...document.querySelectorAll<HTMLElement>(".nav-group")].find((f) => f.dataset.group === "edit")?.click();
       return;
     }
     if (arg === "lib") {

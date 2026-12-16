@@ -9,6 +9,7 @@ mod native;
 mod presence;
 mod recorder;
 mod screenshot;
+mod sound;
 mod stats;
 mod system;
 mod webhook;
@@ -31,13 +32,6 @@ pub struct Core {
     job: editor::SharedJob,
 }
 
-fn beep() {
-    std::thread::spawn(|| unsafe {
-        let _ = windows::Win32::System::Diagnostics::Debug::Beep(880, 60);
-        let _ = windows::Win32::System::Diagnostics::Debug::Beep(1320, 80);
-    });
-}
-
 // ------------------------------------------------------------------ actions
 fn save_now(core: &Core) {
     if core.rec.status().state != "rec" {
@@ -56,11 +50,11 @@ fn screenshot_now(core: &Core) {
     let folder = core.cfg.clips_dir().join("Captures");
     let hwnd = core.rec.current_hwnd();
     let monitor = core.cfg.get_u64("monitor");
-    let sound = core.cfg.get_bool("sound_on_save");
+    let cfg = core.cfg.clone();
     std::thread::spawn(move || match screenshot::take(&folder, hwnd, monitor) {
         Ok(p) => {
-            if sound {
-                beep();
+            if cfg.get_bool("sound_on_save") {
+                sound::play(&cfg);
             }
             let _ = app.emit("screenshot", p.to_string_lossy().to_string());
         }
@@ -235,7 +229,7 @@ fn clip_thumb(core: State<Core>, path: String) -> (String, f64) {
 fn create_folder(core: State<Core>, name: String) -> Result<String, String> {
     let n = library::clean_name(&name);
     if n.is_empty() || library::RESERVED.contains(&n.to_lowercase().as_str()) {
-        return Err("Ce nom de dossier n'est pas possible.".into());
+        return Err("Ce nom de groupe n'est pas possible.".into());
     }
     std::fs::create_dir_all(core.cfg.clips_dir().join(&n)).map_err(|e| e.to_string())?;
     Ok(n)
@@ -245,11 +239,32 @@ fn create_folder(core: State<Core>, name: String) -> Result<String, String> {
 fn rename_folder(core: State<Core>, old: String, new: String) -> Result<String, String> {
     let n = library::clean_name(&new);
     if n.is_empty() || library::RESERVED.contains(&n.to_lowercase().as_str()) {
-        return Err("Ce nom de dossier n'est pas possible.".into());
+        return Err("Ce nom de groupe n'est pas possible.".into());
     }
-    let root = core.cfg.clips_dir();
-    std::fs::rename(root.join(&old), root.join(&n)).map_err(|e| e.to_string())?;
+    library::rename_folder(&core.cfg.clips_dir(), &old, &n)?;
     Ok(n)
+}
+
+/// Range un clip dans un groupe (folder) ou le remet dans Mes clips (None).
+#[tauri::command(async)]
+fn move_clip(core: State<Core>, path: String, folder: Option<String>) -> Result<String, String> {
+    library::move_clip(std::path::Path::new(&path), &core.cfg.clips_dir(), folder.as_deref())
+}
+
+// ------------------------------------------------------------------ son de confirmation
+#[tauri::command(async)]
+fn read_sound(path: String) -> Result<Vec<u8>, String> {
+    sound::read(&path)
+}
+
+#[tauri::command(async)]
+fn save_sound(pcm: Vec<i16>) -> Result<(), String> {
+    sound::save(pcm)
+}
+
+#[tauri::command]
+fn play_sound(core: State<Core>) {
+    sound::play(&core.cfg);
 }
 
 #[tauri::command(async)]
@@ -720,7 +735,7 @@ pub fn run() {
                         let core = handle.state::<Core>();
                         if i == 0 {
                             if sound.get_bool("sound_on_save") {
-                                beep();
+                                sound::play(&sound);
                             }
                             save_now(&core);
                         } else {
@@ -943,7 +958,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config, set_config, rec_status, toggle_pause, save_clip, take_screenshot, hotkeys_suspend,
             hotkeys_resume, buffered_seconds, clips_dir, open_captures, list_clips, list_folders, clip_thumb,
-            create_folder, rename_folder, delete_folder, copy_to_folder, rename_clip, delete_clip, copy_clip,
+            create_folder, rename_folder, delete_folder, copy_to_folder, move_clip, read_sound, save_sound, play_sound, rename_clip, delete_clip, copy_clip,
             capture_sources, set_autostart, rec_sources, editor_open, editor_frames, export_plan, av1_supported, pc_analysis, read_recipe, save_recipe, clip_dependents, bake_recipe, ai_enhance, replace_with_effects, export_clip, save_edit,
             cancel_job, selftest_mode, selftest_log, discord_account, discord_login, discord_logout, presence_info, app_version, import_background, list_backgrounds, delete_background, selftest_mode_arg, captures_dir, list_captures, copy_capture, delete_capture, watch_audio,
             make_montage, set_favorite, send_webhook, open_discord_channel

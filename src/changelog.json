@@ -1,5 +1,15 @@
 [
   {
+    "version": "2.2.7",
+    "date": "2026-12-16",
+    "title": "Groupes de clips et son de confirmation au choix",
+    "items": [
+      "Tes groupes sont dans le menu de gauche : un clip rangé dans un groupe quitte Mes clips",
+      "Choisis ton propre son de confirmation dans Personnaliser (1 Mo et 3 secondes maximum), avec le volume",
+      "Les montages et les versions IA suivent leur clip quand il change de groupe"
+    ]
+  },
+  {
     "version": "2.2.6",
     "date": "2026-12-12",
     "title": "Flou de mouvement et réglages précis des effets",

@@ -64,6 +64,17 @@ export function persoPageHtml() {
       <span class="grow"></span>
       <button class="btn ghost" id="pz-reset" style="margin:0">Rétablir par défaut</button>
     </div>
+    <div class="pz-cur pz-sound">
+      <div class="pz-s-ico">${icon("volume", 20)}</div>
+      <div class="pz-cur-txt"><small>Son de confirmation</small><b id="pz-snd-name"></b></div>
+      <label class="switch"><input type="checkbox" id="pz-snd-on"><span class="track"></span><span>Jouer un son quand un clip est sauvegardé</span></label>
+      <div class="pz-vsep"></div>
+      <div class="pz-sliders" id="pz-snd-vol-box"><label><small><span>Volume</span> <span id="pz-snd-vol-v"></span></small><input type="range" id="pz-snd-vol" min="0" max="100" step="1"></label></div>
+      <span class="grow"></span>
+      <button class="btn" id="pz-snd-play" style="margin:0">${icon("play", 15)}<span>Écouter</span></button>
+      <button class="btn" id="pz-snd-pick" style="margin:0" title="MP3, WAV, OGG, M4A ou FLAC · 1 Mo maximum · 3 secondes maximum">${icon("plus", 15)}<span>Choisir un son</span></button>
+      <div class="pz-s-hint"><span class="small">1 Mo maximum · un son plus long est coupé à 3 secondes</span><button class="linkbtn" id="pz-snd-reset">Remettre le bip</button></div>
+    </div>
     <div class="pz-bar">
       <div class="tabs"><button class="tab on" data-tab="discover">Découvrir</button><button class="tab" data-tab="mine">Mes fonds d'écran</button></div>
       <span class="grow"></span>
@@ -72,6 +83,23 @@ export function persoPageHtml() {
     </div>
     <div class="pz-grid" id="pz-grid"></div>
   </div>`;
+}
+
+/** Durée gardée d'un son choisi (secondes). */
+const SOUND_MAX = 3;
+/** Décode un fichier audio : 48 kHz stéréo, 3 s au plus, avec un petit fondu quand il est coupé. */
+export async function decodeSound(bytes: number[]): Promise<{ pcm: number[]; cut: boolean }> {
+  const rate = 48000;
+  const b = await new OfflineAudioContext(2, rate, rate).decodeAudioData(new Uint8Array(bytes).buffer);
+  const n = Math.min(b.length, SOUND_MAX * rate), cut = b.length > n, fade = rate * 0.15;
+  const l = b.getChannelData(0), r = b.getChannelData(b.numberOfChannels > 1 ? 1 : 0);
+  const pcm = new Array<number>(n * 2);
+  for (let i = 0; i < n; i++) {
+    const k = 32767 * (cut ? Math.min(1, (n - i) / fade) : 1);
+    pcm[i * 2] = Math.round(Math.max(-1, Math.min(1, l[i])) * k);
+    pcm[i * 2 + 1] = Math.round(Math.max(-1, Math.min(1, r[i])) * k);
+  }
+  return { pcm, cut };
 }
 
 export function initPerso(ctx: Ctx) {
@@ -120,6 +148,40 @@ export function initPerso(ctx: Ctx) {
   }
   // le bouton de la barre du haut passe aussi par ici
   (window as any).__flashrecSetMode = setMode;
+
+  // ---- son de confirmation
+  const sOn = $<HTMLInputElement>("#pz-snd-on"), sVol = $<HTMLInputElement>("#pz-snd-vol");
+  function refreshSound() {
+    sOn.checked = !!cfg.sound_on_save;
+    sVol.value = String(cfg.save_sound_volume ?? 60);
+    $("#pz-snd-vol-v").textContent = `${sVol.value} %`;
+    $("#pz-snd-name").textContent = cfg.save_sound || "Bip de FlashRec";
+    $("#pz-snd-reset").style.display = cfg.save_sound ? "" : "none";
+    $("#pz-snd-vol-box").classList.toggle("off", !cfg.sound_on_save);
+  }
+  sOn.onchange = async () => { await ctx.setCfg("sound_on_save", sOn.checked); refreshSound(); };
+  sVol.oninput = () => ($("#pz-snd-vol-v").textContent = `${sVol.value} %`);
+  sVol.onchange = async () => { await ctx.setCfg("save_sound_volume", Number(sVol.value)); invoke("play_sound"); };
+  $("#pz-snd-play").onclick = () => invoke("play_sound");
+  $("#pz-snd-reset").onclick = async () => { await ctx.setCfg("save_sound", ""); refreshSound(); invoke("play_sound"); };
+  async function useSound(path: string) {
+    let bytes: number[];
+    try { bytes = await invoke<number[]>("read_sound", { path }); } catch (e) { ctx.toast(String(e)); return; }
+    try {
+      const { pcm, cut } = await decodeSound(bytes);
+      await invoke("save_sound", { pcm });
+      await ctx.setCfg("save_sound", path.split(/[\\/]/).pop()!);
+      await ctx.setCfg("sound_on_save", true);
+      refreshSound();
+      invoke("play_sound");
+      ctx.toast(cut ? "Son ajouté, coupé à 3 secondes" : "Son ajouté");
+    } catch { ctx.toast("Ce son est vide ou illisible."); }
+  }
+  (window as any).__flashrecUseSound = useSound; // auto-test
+  $("#pz-snd-pick").onclick = async () => {
+    const f = await pickFile({ multiple: false, title: "Son de confirmation", filters: [{ name: "Sons", extensions: ["mp3", "wav", "ogg", "m4a", "aac", "flac", "opus", "webm"] }] });
+    if (typeof f === "string") useSound(f);
+  };
 
   // ---- onglets, filtres, recherche
   document.querySelectorAll<HTMLButtonElement>(".pz-bar .tab").forEach((b) => (b.onclick = async () => {
@@ -205,6 +267,7 @@ export function initPerso(ctx: Ctx) {
   }
 
   refreshCurrent();
+  refreshSound();
   render();
-  return { refresh: () => { refreshCurrent(); render(); } };
+  return { refresh: () => { refreshCurrent(); refreshSound(); render(); } };
 }

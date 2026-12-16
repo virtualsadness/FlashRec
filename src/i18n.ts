@@ -85,6 +85,7 @@ export function tr(src: string): string | null {
 }
 
 function doText(n: Node) {
+  if (n.parentElement?.closest("[data-no-tr]")) return; // nom choisi par l'utilisateur
   const cur = n.nodeValue ?? "";
   const mem = textMem.get(n);
   const src = mem && mem.out === cur ? mem.src : cur;

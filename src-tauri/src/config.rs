@@ -37,6 +37,8 @@ fn defaults() -> Map<String, Value> {
         "bg_blur": 4,
         "open_editor_after_save": false,
         "sound_on_save": true,
+        "save_sound": "",
+        "save_sound_volume": 60,
         "discord_presence": true,
         "discord_status": "",
         "autostart": false,

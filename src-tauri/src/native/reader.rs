@@ -585,6 +585,11 @@ pub fn audio_track(p: &Path, index: usize, t0: f64, t1: Option<f64>) -> Result<V
 }
 
 pub fn write_wav(path: &Path, pcm: &[i16]) -> std::io::Result<()> {
+    std::fs::write(path, wav_bytes(pcm))
+}
+
+/// Fichier WAV complet (48 kHz stéréo 16 bits) en mémoire.
+pub fn wav_bytes(pcm: &[i16]) -> Vec<u8> {
     let data = pcm.len() as u32 * 2;
     let mut b = Vec::with_capacity(44 + data as usize);
     b.extend_from_slice(b"RIFF");
@@ -602,7 +607,7 @@ pub fn write_wav(path: &Path, pcm: &[i16]) -> std::io::Result<()> {
     for v in pcm {
         b.extend_from_slice(&v.to_le_bytes());
     }
-    std::fs::write(path, b)
+    b
 }
 
 /// Images (JPEG, largeur `width`) aux instants demandés.

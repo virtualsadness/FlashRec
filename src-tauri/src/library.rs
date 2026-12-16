@@ -128,6 +128,7 @@ pub struct ClipInfo {
 pub struct FolderInfo {
     pub name: String,
     pub count: usize,
+    pub size: u64,
 }
 
 pub fn clean_name(name: &str) -> String {
@@ -280,11 +281,11 @@ pub fn list_folders(root: &Path) -> Vec<FolderInfo> {
             rd.flatten()
                 .filter(|e| e.path().is_dir())
                 .filter(|e| !RESERVED.contains(&e.file_name().to_string_lossy().to_lowercase().as_str()))
-                .map(|e| FolderInfo {
-                    name: e.file_name().to_string_lossy().into(),
-                    count: std::fs::read_dir(e.path())
-                        .map(|r| r.flatten().filter(|x| is_clip(&x.path())).count())
-                        .unwrap_or(0),
+                .map(|e| {
+                    let sizes: Vec<u64> = std::fs::read_dir(e.path())
+                        .map(|r| r.flatten().filter(|x| is_clip(&x.path())).map(|x| x.metadata().map(|m| m.len()).unwrap_or(0)).collect())
+                        .unwrap_or_default();
+                    FolderInfo { name: e.file_name().to_string_lossy().into(), count: sizes.len(), size: sizes.iter().sum() }
                 })
                 .collect()
         })
@@ -412,6 +413,99 @@ pub fn rename_clip(p: &Path, root: &Path, new_name: &str) -> Result<String, Stri
     Ok(dst.to_string_lossy().into())
 }
 
+/// Deux noms du même fichier sur le disque ? (les anciennes copies dans les dossiers sont des liens vers l'original)
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let id = |p: &Path| {
+        let f = std::fs::File::open(p).ok()?;
+        let mut i = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut i).ok()? };
+        Some((i.dwVolumeSerialNumber, i.nFileIndexHigh, i.nFileIndexLow))
+    };
+    matches!((id(a), id(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// Les montages et les versions IA qui lisaient `old` lisent maintenant `new` (clés « Dossier/nom.mp4 »).
+fn follow(root: &Path, map: impl Fn(&str) -> Option<String>) {
+    for u in all_recipes(root) {
+        if let Some(mut r) = read_recipe(&u) {
+            if let Some(k) = map(&r.source) {
+                r.source = k;
+                let _ = std::fs::write(&u, serde_json::to_string_pretty(&r).unwrap_or_default());
+            }
+        }
+    }
+    update_index(|idx| {
+        for v in idx.values_mut() {
+            if let Some(k) = v.get("ai_of").and_then(|x| x.as_str()).and_then(&map) {
+                v["ai_of"] = k.into();
+            }
+        }
+    });
+}
+
+/// Déplace un clip dans un groupe, ou dans Mes clips (None). Les montages et versions IA qui le lisent suivent.
+pub fn move_clip(p: &Path, root: &Path, folder: Option<&str>) -> Result<String, String> {
+    let dir = match folder {
+        Some(f) if !f.is_empty() => root.join(f),
+        _ => root.to_path_buf(),
+    };
+    if p.parent() == Some(dir.as_path()) {
+        return Ok(p.to_string_lossy().into());
+    }
+    if !dir.is_dir() {
+        return Err("Ce groupe n'existe plus.".into());
+    }
+    let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let ext = if is_recipe(p) { RECIPE_EXT } else { "mp4" };
+    let old_key = rel_key(p, root);
+    let old_th = thumb_file(p, root);
+    let mut dst = dir.join(format!("{stem}.{ext}"));
+    if dst.exists() && same_file(p, &dst) {
+        // déjà rangé ici par une ancienne version (même fichier, deux noms) : un seul nom suffit, rien n'est perdu
+        std::fs::remove_file(p).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&old_th);
+    } else {
+        let mut n = 2;
+        while dst.exists() {
+            dst = dir.join(format!("{stem} ({n}).{ext}"));
+            n += 1;
+        }
+        std::fs::rename(p, &dst).map_err(|e| format!("Impossible de déplacer le clip : {e}"))?;
+        let _ = std::fs::rename(&old_th, thumb_file(&dst, root));
+        // l'index se fait par nom de fichier : rien à changer sauf si le nom a changé
+        let (a, b) = (p.file_name().unwrap_or_default().to_string_lossy().to_string(), dst.file_name().unwrap_or_default().to_string_lossy().to_string());
+        if a != b {
+            update_index(|idx| {
+                if let Some(v) = idx.get(&a).cloned() {
+                    idx.insert(b, v);
+                }
+            });
+        }
+    }
+    let key = rel_key(&dst, root);
+    follow(root, |k| (k == old_key).then(|| key.clone()));
+    Ok(dst.to_string_lossy().into())
+}
+
+/// Renomme un groupe : ses clips, miniatures, montages et versions IA suivent.
+pub fn rename_folder(root: &Path, old: &str, new: &str) -> Result<(), String> {
+    let (from, to) = (root.join(old), root.join(new));
+    if to.exists() && !old.eq_ignore_ascii_case(new) {
+        return Err("Un groupe porte déjà ce nom.".into());
+    }
+    let clips: Vec<PathBuf> = std::fs::read_dir(&from).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| is_clip(p)).collect()).unwrap_or_default();
+    std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
+    for p in clips {
+        let _ = std::fs::rename(thumb_file(&p, root), thumb_file(&to.join(p.file_name().unwrap_or_default()), root));
+    }
+    let pre = format!("{old}/");
+    follow(root, |k| k.strip_prefix(&pre).map(|r| format!("{new}/{r}")));
+    Ok(())
+}
+
 /// Copie un clip dans un dossier (l'original reste). Renvoie le chemin de la copie.
 pub fn copy_into(p: &Path, root: &Path, folder: &str) -> Result<String, String> {
     let dir = root.join(folder);
@@ -435,4 +529,53 @@ pub fn copy_into(p: &Path, root: &Path, folder: &str) -> Result<String, String> 
         }
     });
     Ok(dst.to_string_lossy().into())
+}
+
+#[cfg(test)]
+mod tests_groupes {
+    use super::*;
+
+    #[test]
+    fn deplacer_et_renommer() {
+        let t = std::env::temp_dir().join(format!("flashrec-groupes-{}", std::process::id()));
+        unsafe { std::env::set_var("FLASHREC_TEST_DIR", &t) };
+        let root = t.join("clips");
+        std::fs::create_dir_all(root.join("Cheat")).unwrap();
+        std::fs::create_dir_all(t.join("local")).unwrap();
+        let a = root.join("a.mp4");
+        std::fs::write(&a, b"video").unwrap();
+        let rec = save_recipe(&root, &a, Recipe { t_out: 1.0, ..Default::default() }, None).unwrap();
+        std::fs::write(root.join("a (IA).mp4"), b"ia").unwrap();
+        link_ai(&root.join("a (IA).mp4"), &a, 0.0, &root);
+        set_fav(&a, true);
+        // dans le groupe : plus dans Mes clips, montage et IA suivent, favori gardé
+        let m = move_clip(&a, &root, Some("Cheat")).unwrap();
+        assert!(!a.exists() && Path::new(&m).exists());
+        assert!(!list_clips(&root, None).iter().any(|c| c.name == "a"));
+        assert!(list_clips(&root, Some("Cheat")).iter().any(|c| c.name == "a" && c.fav));
+        assert_eq!(read_recipe(Path::new(&rec)).unwrap().source, "Cheat/a.mp4");
+        assert_eq!(index()["a (IA).mp4"]["ai_of"], "Cheat/a.mp4");
+        // groupe renommé
+        rename_folder(&root, "Cheat", "Triche").unwrap();
+        assert_eq!(read_recipe(Path::new(&rec)).unwrap().source, "Triche/a.mp4");
+        assert_eq!(index()["a (IA).mp4"]["ai_of"], "Triche/a.mp4");
+        // retour dans Mes clips
+        move_clip(&root.join("Triche/a.mp4"), &root, None).unwrap();
+        assert!(a.exists());
+        assert_eq!(read_recipe(Path::new(&rec)).unwrap().source, "a.mp4");
+        // même nom, autre contenu : rien n'est écrasé
+        std::fs::write(root.join("Triche/a.mp4"), b"autre").unwrap();
+        let m = move_clip(&a, &root, Some("Triche")).unwrap();
+        assert!(m.ends_with("a (2).mp4"));
+        assert_eq!(std::fs::read(root.join("Triche/a.mp4")).unwrap(), b"autre");
+        assert_eq!(std::fs::read(&m).unwrap(), b"video");
+        // ancienne copie liée : un seul exemplaire reste
+        let b = root.join("b.mp4");
+        std::fs::write(&b, b"b").unwrap();
+        std::fs::hard_link(&b, root.join("Triche/b.mp4")).unwrap();
+        let m = move_clip(&b, &root, Some("Triche")).unwrap();
+        assert!(!b.exists() && m.ends_with("b.mp4") && std::fs::read(&m).unwrap() == b"b");
+        assert!(!root.join("Triche/b (2).mp4").exists());
+        let _ = std::fs::remove_dir_all(&t);
+    }
 }
